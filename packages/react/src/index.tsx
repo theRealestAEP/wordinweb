@@ -8,10 +8,12 @@ import {
   drawPresenceSelections,
 } from "./presence-cursors.js";
 import type { PresencePosition } from "@wordinweb/collab/client";
+import { PasswordPrompt } from "./password-prompt.js";
 import {
   type SelectionSegment,
   collectRevisions,
   DocxDocument,
+  PasswordError,
   DocxEditor,
   EditHistory,
   LineNumberingPatch,
@@ -745,6 +747,16 @@ export interface DocxViewApi {
   exportPrintHtml(): string | null;
   /** Serialize the (edited) document back to .docx bytes. */
   save(): Uint8Array;
+  /**
+   * The .docx for a file the user keeps: save(), encrypted as Word encrypts
+   * it when the document has a password. save() stays plain, for autosave
+   * and collaboration inside the app.
+   */
+  saveFile(): Uint8Array;
+  /** The password the document opened with, or that setPassword gave it. */
+  password(): string | undefined;
+  /** Word's Encrypt with Password: saveFile() encrypts with `password`; an empty or undefined one removes it. */
+  setPassword(password: string | undefined): void;
   /** Page count after the latest layout. */
   pageCount(): number;
   /**
@@ -1200,6 +1212,12 @@ export function DocxView({
   /** The keyboard format painter's clipboard (⌥⌘C copies, ⌥⌘V pastes). */
   const painterRef = useRef<SelectionFormat | null>(null);
   const [error, setError] = useState<Error | null>(null);
+  // A password-encrypted source: the password typed for it, and the prompt
+  // shown while none (or a wrong one) was. Both name their source, so a new
+  // file never opens with the last one's password.
+  const [unlock, setUnlock] = useState<{ source: DocxViewProps["source"]; password: string } | null>(null);
+  const [passwordPrompt, setPasswordPrompt] = useState<{ source: DocxViewProps["source"]; reason: PasswordError["reason"] } | null>(null);
+  const password = unlock?.source === source ? unlock.password : undefined;
   const [layoutBusy, setLayoutBusy] = useState(false);
   // Fit-to-width scale (page-width / container-width) recomputed on resize, and
   // the compact-chrome flag. The effective zoom driven into the renderer caps
@@ -1706,7 +1724,8 @@ export function DocxView({
         }
       }
       if (cancelled) return;
-      const doc = liveDoc ?? (cached ? cached.doc : DocxDocument.load(bytes!));
+      const doc = liveDoc ?? (cached ? cached.doc : DocxDocument.load(bytes!, { password }));
+      setPasswordPrompt(null);
       if (!cached) docCacheRef.current = { source, doc, history: new EditHistory(doc) };
       // Expose an in-place repaint for the live-collab renderSignal effect.
       //
@@ -3882,6 +3901,11 @@ export function DocxView({
             return html;
           },
           save: () => doc.save(),
+          saveFile: () => doc.saveFile(),
+          password: () => doc.password,
+          setPassword: (value) => {
+            doc.password = value || undefined;
+          },
           setSuggesting: (on, author) => editor?.setSuggesting(on, author ?? commentAuthor),
           isSuggesting: () => editor?.isSuggesting() ?? false,
           // The editor re-renders through host.rerender (which updates pages).
@@ -3952,6 +3976,10 @@ export function DocxView({
       if (effZoomRef.current !== curZoom) applyZoomRef.current(effZoomRef.current);
     })().catch((e: unknown) => {
       if (cancelled) return;
+      if (e instanceof PasswordError) {
+        setPasswordPrompt({ source, reason: e.reason });
+        return;
+      }
       const err = e instanceof Error ? e : new Error(String(e));
       setError(err);
       onError?.(err);
@@ -3979,7 +4007,7 @@ export function DocxView({
       handle?.destroy();
       handle = null;
     };
-  }, [source, editable, commentAuthor, showComments, revisions]);
+  }, [source, password, editable, commentAuthor, showComments, revisions]);
 
   // Live-collab in-place repaint. When the replica applies a broadcast it
   // mutates the SAME doc object we already rendered (collab.doc) and bumps
@@ -4156,6 +4184,12 @@ export function DocxView({
           <div style={{ padding: 16, color: "#b00020", fontFamily: "system-ui" }}>
             Failed to render document: {error.message}
           </div>
+        )}
+        {passwordPrompt?.source === source && (
+          <PasswordPrompt
+            incorrect={passwordPrompt.reason === "incorrect"}
+            onSubmit={(value) => setUnlock({ source, password: value })}
+          />
         )}
       </div>
       {layoutBusy && (

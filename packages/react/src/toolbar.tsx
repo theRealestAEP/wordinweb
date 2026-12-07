@@ -6331,7 +6331,62 @@ function ReviewTab({
       <FindReplaceMenu api={api} />
       <Sep />
       <CompareEntry api={api} />
+      <Sep />
+      <EncryptDialog api={api} />
     </>
+  );
+}
+
+/**
+ * Word's Encrypt Document dialog (File > Info > Protect Document > Encrypt
+ * with Password): the password a downloaded file opens with, typed twice.
+ * An empty password removes the encryption, as in Word.
+ */
+function EncryptDialog({ api }: { api: DocxViewApi | null }) {
+  const [open, setOpen] = useState(false);
+  const [password, setPassword] = useState("");
+  const [confirm, setConfirm] = useState("");
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const close = useCallback(() => setOpen(false), []);
+  const encrypted = api?.password() !== undefined;
+  const mismatch = password !== confirm;
+  const apply = () => {
+    if (mismatch) return;
+    api?.setPassword(password || undefined);
+    setOpen(false);
+  };
+  return (
+    <span style={{ display: "contents" }}>
+      <Btn
+        label={encrypted ? "Encrypted" : "Encrypt"}
+        title={encrypted ? "The downloaded file needs a password to open. Change or remove it" : "Require a password to open the downloaded file"}
+        active={open || encrypted}
+        buttonRef={triggerRef}
+        onClick={() => {
+          const current = api?.password() ?? "";
+          setPassword(current);
+          setConfirm(current);
+          setOpen(!open);
+        }}
+      />
+      {open && (
+        <AnchoredDialog anchorRef={triggerRef} title="Encrypt with Password" width={268} onClose={close} onApply={apply} applyDisabled={mismatch}>
+          <label style={dialogFieldRow}>
+            <span>Password</span>
+            <input data-dxw-field="" type="password" aria-label="Password" autoComplete="new-password" value={password} onChange={(event) => setPassword(event.target.value)} style={dialogInput} />
+          </label>
+          <label style={dialogFieldRow}>
+            <span>Reenter</span>
+            <input data-dxw-field="" type="password" aria-label="Reenter password" autoComplete="new-password" value={confirm} onChange={(event) => setConfirm(event.target.value)} style={dialogInput} />
+          </label>
+          <span style={{ fontSize: 11, color: mismatch ? "#b00020" : T.muted }}>
+            {mismatch
+              ? "The passwords are not the same."
+              : "Caution: a lost or forgotten password cannot be recovered. Leave the password empty to remove the encryption."}
+          </span>
+        </AnchoredDialog>
+      )}
+    </span>
   );
 }
 
@@ -7759,7 +7814,7 @@ export function DocxToolbar({
           <Btn buttonRef={helpTrigger} label="Help" title={`Help and keyboard shortcuts (${shortcut("/")})`} onClick={() => setHelpOpen(true)} />
         )}
         {on("download") && onSave && (
-          <Btn label="Download" title="Save edited .docx" onClick={() => api && onSave(api.save())} />
+          <Btn label="Download" title="Save edited .docx" onClick={() => api && onSave(api.saveFile())} />
         )}
       </div>
       {/*
