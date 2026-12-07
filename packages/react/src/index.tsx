@@ -911,6 +911,8 @@ export interface DocxViewProps {
   /** Fires when the document is ready; the api is only usable while mounted. */
   onReady?: (api: DocxViewApi) => void;
   onError?: (error: Error) => void;
+  /** The source is password-encrypted: the view shows its password prompt instead of pages. */
+  onPasswordRequired?: (reason: "required" | "incorrect") => void;
   /**
    * Optional collaborative session (from `wordinweb/collab`'s `useCollab`).
    * When provided, the editor forwards each local edit as an intent via
@@ -1193,6 +1195,7 @@ export function DocxView({
   onPageCountChange,
   onReady,
   onError,
+  onPasswordRequired,
   commentAuthor = "You",
   commentMentions = [],
   showComments = true,
@@ -3978,6 +3981,7 @@ export function DocxView({
       if (cancelled) return;
       if (e instanceof PasswordError) {
         setPasswordPrompt({ source, reason: e.reason });
+        onPasswordRequired?.(e.reason);
         return;
       }
       const err = e instanceof Error ? e : new Error(String(e));

@@ -573,6 +573,7 @@ export function LocalEditor({
           }}
           onLoad={() => setLoading(null)}
           onError={() => setLoading(null)}
+          onPasswordRequired={() => setLoading(null)}
           onMissingFonts={setMissingFonts}
         />
       </div>
