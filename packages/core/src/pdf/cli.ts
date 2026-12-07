@@ -28,14 +28,18 @@ Options:
                   (repeatable; WORDINWEB_FONT_DIRS adds directories the same way)
   -h, --help      show this help
 
-Exit codes: 0 done; 1 failed; 2 usage; 3 unsupported_script (text in a script
-the renderer cannot shape); 4 not_docx; 5 damaged; 6 unsupported_format (a
-password-protected document, an RTF, PDF or OpenDocument file); 7
-unsupported_content (content Word prints that the renderer does not read, such
-as a w:altChunk: an HTML or RTF part Word imports on open); 8 too_large (the
-document is over the size limits).`;
+A password-encrypted document opens with the password in the environment
+variable DOCX_PDF_PASSWORD (an argument would show in the process list).
 
-const EXIT: Record<PdfRenderErrorCode, number> = { failed: 1, unsupported_script: 3, not_docx: 4, damaged: 5, unsupported_format: 6, unsupported_content: 7, too_large: 8 };
+Exit codes: 0 done; 1 failed; 2 usage; 3 unsupported_script (text in a script
+the renderer cannot shape); 4 not_docx; 5 damaged; 6 unsupported_format (an
+RTF, PDF or OpenDocument file, or a password-protected document it cannot
+decrypt); 7 unsupported_content (content Word prints that the renderer does not
+read, such as a w:altChunk: an HTML or RTF part Word imports on open); 8
+too_large (the document is over the size limits); 9 password (an encrypted
+document with no password, or a wrong one, in DOCX_PDF_PASSWORD).`;
+
+const EXIT: Record<PdfRenderErrorCode, number> = { failed: 1, unsupported_script: 3, not_docx: 4, damaged: 5, unsupported_format: 6, unsupported_content: 7, too_large: 8, password: 9 };
 
 const args = process.argv.slice(2);
 if (args.includes("-h") || args.includes("--help")) {
@@ -67,7 +71,7 @@ if (unknown || !input || !output || extra) {
 }
 const t0 = performance.now();
 try {
-  const result = await renderDocxToPdf(input, createWriteStream(output), { comments, markup, authors, extraFontDirs });
+  const result = await renderDocxToPdf(input, createWriteStream(output), { comments, markup, authors, extraFontDirs, password: process.env.DOCX_PDF_PASSWORD });
   const ms = Math.round(performance.now() - t0);
   const rss = Math.round(process.resourceUsage().maxRSS / 1024);
   console.log(JSON.stringify({ input, output, pages: result.pages, ms, maxRssMB: rss, fonts: result.fonts, missingFonts: result.missingFonts, missingCharacters: result.missingCharacters, unsupportedImages: result.unsupportedImages }));

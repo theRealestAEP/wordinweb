@@ -68,6 +68,8 @@ export interface RenderPdfOptions {
    * author's changes and comments are in one color, red (moves stay green).
    */
   authors?: boolean;
+  /** The password of a password-encrypted .docx or .doc. */
+  password?: string;
 }
 
 export interface RenderPdfResult {
@@ -150,6 +152,7 @@ async function render(source: string | ByteSource, out: Writable, options: Rende
   const authors = options.authors !== false;
   const opened = await openStreamingDocument(typeof source === "string" ? fileSource(source) : source, {
     borrowMedia: true,
+    password: options.password,
     markup: options.markup,
     authors: options.authors,
     onBlock: (block, index) => {

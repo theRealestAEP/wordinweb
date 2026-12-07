@@ -12,6 +12,7 @@ import { isWordDocumentFile, openDocStreams } from "../src/doc/streams.js";
 import { parseFib } from "../src/doc/fib.js";
 import { applyParaSprms, newParaProps, pPrXml } from "../src/doc/sprm.js";
 import { PdfRenderError, renderDocxToPdf } from "../src/pdf/render.js";
+import { PasswordError } from "../src/password.js";
 
 // Word 97-2003 .doc files desktop Word saved from the .docx beside each
 // (scripts/render-eval's legacy eval), all under 40 KB.
@@ -331,15 +332,16 @@ describe("the .doc reader", () => {
     word6[at + 3] = 0;
     word6[at + 0x0b] |= 0x01;
     expect(() => docToDocx(word6)).toThrow(/unsupported format: a password-protected document \(Word 6\.0\/95 encryption\)/);
-    // An encrypted one: fEncrypted in the FIB's flags.
+    // An encrypted one: fEncrypted in the FIB's flags. It asks for the
+    // password (encryption.test.ts opens real ones).
     const encrypted = bytes("parity-lists--v00.doc").slice();
     encrypted[at + 0x0b] |= 0x01;
-    expect(() => docToDocx(encrypted)).toThrow(/unsupported format: a password-protected document/);
+    expect(() => docToDocx(encrypted)).toThrow(PasswordError);
     const out = new PassThrough();
     out.resume();
     const error = await renderDocxToPdf({ size: async () => encrypted.length, read: async (a, b) => encrypted.subarray(a, b) }, out).catch((e: unknown) => e);
     expect(error).toBeInstanceOf(PdfRenderError);
-    expect((error as PdfRenderError).code).toBe("unsupported_format");
+    expect((error as PdfRenderError).code).toBe("password");
   });
 });
 
