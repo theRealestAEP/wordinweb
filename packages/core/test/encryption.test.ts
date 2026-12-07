@@ -39,6 +39,7 @@ describe("opening password-encrypted documents", () => {
     ["standard.docx", plainDocx],
     ["rc4.doc", plainDoc],
     ["rc4-cryptoapi.doc", plainDoc],
+    ["xor.doc", plainDoc],
   ])("%s needs the password, refuses a wrong one, and opens with the right one", (name, plain) => {
     expect(passwordError(() => DocxDocument.load(bytes(name)))).toBe("required");
     expect(passwordError(() => DocxDocument.load(bytes(name), { password: "password1" }))).toBe("incorrect");

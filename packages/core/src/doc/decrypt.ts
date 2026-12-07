@@ -7,6 +7,7 @@
 import { md5, sha1 } from "@noble/hashes/legacy";
 import { PasswordError, utf16le } from "../password.js";
 import { u16, u32 } from "./bytes.js";
+import { deobfuscate, xorArrayFor } from "./xor.js";
 
 /** The bytes of the FibBase, which are never encrypted. */
 const FIB_BASE_SIZE = 0x44;
@@ -103,7 +104,7 @@ function decryptStream(data: Uint8Array, keyFor: (block: number) => Uint8Array, 
 }
 
 /**
- * The streams of an RC4-encrypted .doc, decrypted, with fEncrypted cleared
+ * The streams of an encrypted or XOR-obfuscated .doc, decrypted, with fEncrypted cleared
  * so the FIB reads as a plain document's. Throws a PasswordError for a
  * missing or wrong password.
  */
@@ -113,13 +114,21 @@ export function decryptDocStreams(
 ): { wordDocument: Uint8Array; table: Uint8Array; data: Uint8Array | null } {
   const word = streams.wordDocument;
   if (word.length < FIB_BASE_SIZE) throw new Error("damaged: the WordDocument stream is shorter than the FIB");
-  if (u16(word, 0x0a) & 0x8000) throw new Error("unsupported format: a password-protected document (XOR obfuscated)");
   if (password === undefined) throw new PasswordError("required");
+  const flags = u16(word, 0x0a) & ~0x0100;
+  if (u16(word, 0x0a) & 0x8000) {
+    // fObfuscated: lKey is the password verifier, and the streams are XORed
+    // from their first byte, the FibBase excepted.
+    const array = xorArrayFor(password, u32(word, 0x0e));
+    const wordDocument = deobfuscate(word, array, FIB_BASE_SIZE);
+    new DataView(wordDocument.buffer).setUint16(0x0a, flags & ~0x8000, true);
+    return { wordDocument, table: deobfuscate(streams.table, array, 0), data: streams.data && deobfuscate(streams.data, array, 0) };
+  }
   const headerSize = u32(word, 0x0e);
   if (headerSize > streams.table.length) throw new Error("damaged: the encryption header is longer than the Table stream");
   const keyFor = blockKeys(streams.table.subarray(0, headerSize), password);
   const wordDocument = decryptStream(word, keyFor, FIB_BASE_SIZE);
-  new DataView(wordDocument.buffer).setUint16(0x0a, u16(word, 0x0a) & ~0x0100, true);
+  new DataView(wordDocument.buffer).setUint16(0x0a, flags, true);
   return {
     wordDocument,
     table: decryptStream(streams.table, keyFor, headerSize),
