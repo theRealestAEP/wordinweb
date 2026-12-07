@@ -911,6 +911,8 @@ the equation into something else.
 | `setHyphenation` | Set automatic-hyphenation settings: on/off, the hyphenation zone in points (null clears), keep-CAPS-whole. Round-trip state for Word's rendering; this engine's layout does not hyphenate | optional: `auto`, `zonePt`, `noCaps` |
 | `setFootnoteOptions` | Set footnote number format, restart rule (continuous/eachSect/eachPage — eachPage round-trips but is not laid out), start-at, and position (round-trips; layout always places footnotes at the page bottom) | optional: `fmt`, `start`, `restart`, `pos` |
 | `setEndnoteOptions` | Same as `setFootnoteOptions`, for endnotes; position vocabulary is sectEnd/docEnd | optional: `fmt`, `start`, `restart`, `pos` |
+| `setProtection` | Set or remove the editing restriction (`element` "documentProtection": Word's Restrict Editing) or the write protection ("writeProtection": read-only recommendation, password to modify). `attrs` is the element's XML attributes by local name, for example `{"edit":"readOnly","enforcement":"1"}`; null removes the element. A password travels only as the hash attributes Word stores | `element`, `attrs` |
+| `setMarkedAsFinal` | Mark the document as final, or remove the mark. Word opens a final document read-only | `final` |
 | `updateFields` | Write recomputed cached results into the document's fields, one per field in document order | `results` |
 | `createStyle` | Create a paragraph, character, table, or numbering style definition | `style` |
 | `modifyStyle` | Change an existing style definition | `styleId`, `patch` |
