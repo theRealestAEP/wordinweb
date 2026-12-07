@@ -7297,11 +7297,13 @@ export function DocxToolbar({
     restoreSelection();
     const live = api?.getSelectionFormat() ?? null;
     const next = typeof patch === "function" ? patch(live) : patch;
+    // Document protection refuses the format and the view shows why.
+    const refused = api?.editBlockReason("formatting") != null;
     api?.applyFormat(next);
     // Show what the user just asked for rather than what the engine can answer
     // this instant, so the button's own highlight is right between the click
     // and the engine catching up. A later selectionchange re-reads the truth.
-    setFmt(live ? { ...live, ...appliedRunFormat(next) } : null);
+    if (!refused) setFmt(live ? { ...live, ...appliedRunFormat(next) } : null);
   };
 
   // Home-tab controls as ordered groups so the low-frequency ones can fold into
