@@ -50,8 +50,8 @@ export interface DocReader {
   ctx: XmlContext;
 }
 
-export function openDoc(bytes: Uint8Array): DocReader {
-  const streams = openDocStreams(bytes);
+export function openDoc(bytes: Uint8Array, password?: string): DocReader {
+  const streams = openDocStreams(bytes, password);
   const fib = parseFib(streams.wordDocument);
   const pieces = new PieceTable(tableBlob(fib, streams.table, FC.clx), streams.wordDocument, fib.word6);
   const parts = partStarts(fib);

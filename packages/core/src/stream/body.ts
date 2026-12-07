@@ -11,6 +11,8 @@ import { DOCUMENT_LIMITS, XML_PART, ZipBudget, holdXmlCounts, mainDocumentPart }
 import { docPackageFiles } from "../doc/hooks.js";
 import { MetafileWorkspace } from "../doc/officeart.js";
 import { isOleFile } from "../doc/streams.js";
+import { decryptPackage, isEncryptedPackage } from "../encryption.js";
+import { PasswordError } from "../password.js";
 import { FORMAT_HEAD_BYTES, otherFormat } from "../formats.js";
 import { isOldWordFile, oldWordToDocx } from "../oldword/hooks.js";
 import { scanBody } from "./scan.js";
@@ -86,12 +88,14 @@ export interface OpenStreamingOptions {
   /** With markup: false gives every author's changes one color, red
    * (FromFilesOptions.revisionAuthors). Default true. */
   authors?: boolean;
+  /** The password of a password-encrypted .docx or .doc. */
+  password?: string;
   /** The PDF writer consumes each picture before reading the next one. */
   borrowMedia?: boolean;
 }
 
 export async function openStreamingDocument(source: ByteSource, options: OpenStreamingOptions = {}): Promise<StreamingDocument> {
-  const zip = await openPackage(source, options.borrowMedia);
+  const zip = await openPackage(source, options.borrowMedia, options.password);
   const mimetype = zip.entries.has("mimetype") ? await zip.text("mimetype") : undefined;
   if (mimetype?.startsWith("application/vnd.oasis.opendocument")) throw new Error("unsupported format: an OpenDocument file");
   // Every XML part's size, from the directory, is held to what Package
@@ -347,10 +351,10 @@ function parseBlock(el: XmlElement, ctx: DocParseContext): Block | null {
  * document in one of the oldest Word formats (oldword/hooks.ts); a file
  * that is another format altogether is refused from its first bytes, before
  * the zip directory is looked for (formats.ts), and a compound file that
- * holds something else by the converter: a password-protected .docx, an
- * Excel or PowerPoint file.
+ * holds something else by the converter: an Excel or PowerPoint file. A
+ * password-encrypted .docx is decrypted whole (encryption.ts).
  */
-async function openPackage(source: ByteSource, borrowMedia = false): Promise<ZipIndex | PartsIndex> {
+async function openPackage(source: ByteSource, borrowMedia = false, password?: string): Promise<ZipIndex | PartsIndex> {
   const size = await source.size();
   const head = await source.read(0, Math.min(size, FORMAT_HEAD_BYTES));
   if (isOldWordFile(head)) return ZipIndex.open(bytesSource(oldWordToDocx(await source.read(0, size))));
@@ -361,9 +365,14 @@ async function openPackage(source: ByteSource, borrowMedia = false): Promise<Zip
   // Keep compressed BLIPs in the package and expand each only for PDF writing.
   const media: Record<string, PackagePart> = {};
   const workspace: MetafileWorkspace = { buffer: new Uint8Array(0), data: new Uint8Array(0) };
-  const files = docPackageFiles(await source.read(0, size), (name, image, size) => {
+  const whole = await source.read(0, size);
+  if (isEncryptedPackage(whole)) {
+    if (password === undefined) throw new PasswordError("required");
+    return ZipIndex.open(bytesSource(decryptPackage(whole, password)));
+  }
+  const files = docPackageFiles(whole, (name, image, size) => {
     media[name] = { size, read: () => borrowMedia && image.borrowData ? image.borrowData(workspace) : image.data };
-  });
+  }, password);
   return new PartsIndex({ ...files, ...media });
 }
 
