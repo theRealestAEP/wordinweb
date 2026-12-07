@@ -7,7 +7,7 @@ import { isOldWordFile, oldWordPackageFiles } from "./oldword/hooks.js";
 import { decryptPackage, encryptPackage, isEncryptedPackage } from "./encryption.js";
 import { PasswordError } from "./password.js";
 
-export type { FromFilesOptions, NotePart } from "./docx-document.js";
+export type { DocumentProtection, EditRestriction, FromFilesOptions, NotePart, ProtectionElement } from "./docx-document.js";
 
 export interface LoadOptions {
   /** The password of a password-encrypted .docx or .doc. Without it, such a

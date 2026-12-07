@@ -7,6 +7,7 @@ export { DocxDocument } from "./docx.js";
 export type { LoadOptions } from "./docx.js";
 export { PasswordError } from "./password.js";
 export { encryptPackage, decryptPackage, isEncryptedPackage } from "./encryption.js";
+export type { DocumentProtection, EditRestriction, ProtectionElement } from "./docx.js";
 export { docToDocx } from "./doc/hooks.js";
 export type { ConvertHooks } from "./doc/convert.js";
 export { isWordDocumentFile } from "./doc/streams.js";
@@ -71,6 +72,8 @@ export type {
   RegisteredOperationKind,
 } from "./edit/registry.js";
 export { DocxEditor } from "./edit/editor.js";
+export { permittedElements, protectionBlockReason, styleBlockReason } from "./edit/protection.js";
+export type { EditAction, EditBlockReason } from "./edit/protection.js";
 export type { EditorIntent } from "./edit/editor.js";
 export type { ObjectArrangeAction, SelectedObjectCommand, SelectedObjectContext, SelectedObjectKind } from "./edit/editor.js";
 export { SELECTED_OBJECT_COMMANDS, availableObjectCommands, removeDrawingRun } from "./edit/editor.js";
