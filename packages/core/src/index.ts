@@ -69,6 +69,8 @@ export type {
   RegisteredOperationKind,
 } from "./edit/registry.js";
 export { DocxEditor } from "./edit/editor.js";
+export { permittedElements, protectionBlockReason, styleBlockReason } from "./edit/protection.js";
+export type { EditAction, EditBlockReason } from "./edit/protection.js";
 export type { EditorIntent } from "./edit/editor.js";
 export type { ObjectArrangeAction, SelectedObjectCommand, SelectedObjectContext, SelectedObjectKind } from "./edit/editor.js";
 export { SELECTED_OBJECT_COMMANDS, availableObjectCommands, removeDrawingRun } from "./edit/editor.js";
