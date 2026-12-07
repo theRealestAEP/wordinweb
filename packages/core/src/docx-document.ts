@@ -2288,12 +2288,19 @@ export class DocxDocument {
     return verifyPasswordHash(this.protectionAttrs("writeProtection") ?? {}, password);
   }
 
+  /** markedAsFinal(), read once: the editor asks before every edit, and the
+   * custom-properties part can be large. */
+  private finalMark: boolean | null = null;
+
   /** Word's Mark as Final: the _MarkAsFinal custom property. Word opens such
    * a document read-only until the user chooses Edit Anyway. */
   markedAsFinal(): boolean {
-    const custom = this.readXmlOptional(CUSTOM_PROPERTIES_PART);
-    const property = custom?.children.find((p) => p.attrs.name === "_MarkAsFinal");
-    return property?.children[0]?.text === "true";
+    if (this.finalMark === null) {
+      const custom = this.readXmlOptional(CUSTOM_PROPERTIES_PART);
+      const property = custom?.children.find((p) => p.attrs.name === "_MarkAsFinal");
+      this.finalMark = property?.children[0]?.text === "true";
+    }
+    return this.finalMark;
   }
 
   /** Mark as Final as Word writes it: the _MarkAsFinal boolean in
@@ -2323,6 +2330,7 @@ export class DocxDocument {
       });
     }
     raw[CUSTOM_PROPERTIES_PART] = strToU8(serializeXml(custom, true));
+    this.finalMark = final;
 
     // The part needs its package relationship; save() adds the content type.
     const rels = this.readXmlOptional("_rels/.rels");
