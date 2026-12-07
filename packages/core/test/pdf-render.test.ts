@@ -393,7 +393,6 @@ describe("renderDocxToPdf", () => {
       ["html", new TextEncoder().encode("\ufeff\n<!DOCTYPE html><html><body>Hi</body></html>"), /HTML/],
       ["word 2003 xml", new TextEncoder().encode('<?xml version="1.0"?><?mso-application progid="Word.Document"?><w:wordDocument/>'), /Word 2003 XML/],
       ["encrypted", ole("EncryptionInfo"), /password-protected/],
-      ["word6", ole("WordDocument", word6), /password-protected document \(Word 6\.0\/95/],
       ["rtf", new TextEncoder().encode("{\\rtf1\\ansi Hello.\\par }"), /RTF/],
       ["pdf", new TextEncoder().encode("%PDF-1.4\n%%EOF\n"), /PDF/],
       ["odt", odt, /OpenDocument/],
@@ -409,6 +408,8 @@ describe("renderDocxToPdf", () => {
       expect((error as PdfRenderError).code, name).toBe("unsupported_format");
       expect((error as PdfRenderError).message, name).toMatch(expected);
     }
+    // An encrypted Word 6.0/95 file is read, so it asks for its password.
+    await expect(renderDocxToPdf(bytesSource(ole("WordDocument", word6)), new HeldWritable(Infinity))).rejects.toMatchObject({ code: "password" });
     // A zip with no Word document, and bytes that are no file at all, stay not_docx.
     for (const bytes of [makeDocx({ "hello.txt": "hi" }), new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])]) {
       await expect(renderDocxToPdf(bytesSource(bytes), new HeldWritable(Infinity))).rejects.toMatchObject({ code: "not_docx" });

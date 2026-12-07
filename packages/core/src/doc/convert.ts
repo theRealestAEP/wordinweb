@@ -2,6 +2,7 @@
 // with its direct formatting, the styles, lists, sections, headers and
 // footers, footnotes and endnotes, tables, fields and bookmarks, written as
 // WordprocessingML for the same parser, layout and compare a .docx gets.
+import { legacyKeyHashAttrs } from "../protection.js";
 import { parsePlc, parseSttb, u16, u32 } from "./bytes.js";
 import { FC, Fib, PartStarts, parseFib, partStarts, tableBlob } from "./fib.js";
 import { ffDataXml } from "./formfields.js";
@@ -788,6 +789,7 @@ class Converter {
     const { fib, streams } = this.reader;
     const dop = tableBlob(fib, streams.table, FC.dop);
     const out: string[] = [`${XML_HEAD}<w:settings ${W_NS}>`];
+    if (!fib.word6) out.push(documentProtectionXml(dop));
     if (dop.length > 0 && dop[0] & 0x01) out.push("<w:evenAndOddHeaders/>");
     if (dop.length >= 12) {
       const dxaTab = u16(dop, 10);
@@ -836,4 +838,26 @@ function latin1(bytes: Uint8Array): string {
   let s = "";
   for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
   return s;
+}
+
+/**
+ * A Word 97-2003 DOP's Restrict Editing as w:documentProtection ([MS-DOC]
+ * 2.7.2 DopBase, 2.7.6 Dop2003), or "" for none. Word for Mac 16.115 sets
+ * fLockAtn for comments, fLockAtn and Dop2003's fTreatLockAtnAsReadOnly for
+ * no changes, fLockRev for tracked changes and fProtEnabled for forms, and
+ * keeps the password's 32-bit key in lKeyProtDoc (0 for none).
+ */
+function documentProtectionXml(dop: Uint8Array): string {
+  if (dop.length < 0x52) return "";
+  const lockAtn = (dop[6] & 0x10) !== 0;
+  const edit =
+    dop[7] & 0x02 ? "forms"
+    : dop[7] & 0x40 ? "trackedChanges"
+    : lockAtn && dop.length > 0x252 && dop[0x252] & 0x01 ? "readOnly"
+    : lockAtn ? "comments"
+    : null;
+  if (!edit) return "";
+  const key = u32(dop, 0x4e);
+  const attrs = { edit, enforcement: "1", ...(key ? legacyKeyHashAttrs(key) : {}) };
+  return `<w:documentProtection ${Object.entries(attrs).map(([name, value]) => `w:${name}="${value}"`).join(" ")}/>`;
 }

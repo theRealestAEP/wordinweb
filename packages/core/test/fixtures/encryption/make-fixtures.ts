@@ -4,7 +4,12 @@
 //   rc4.doc             Office 97 RC4 encryption ([MS-OFFCRYPTO] 2.3.6)
 //   rc4-cryptoapi.doc   RC4 CryptoAPI encryption, 128-bit ([MS-OFFCRYPTO] 2.3.5)
 //   xor.doc             XOR obfuscation ([MS-OFFCRYPTO] 2.3.7, Method 2), which
-//                       msoffcrypto-tool does not read: no independent check
+//                       msoffcrypto-tool does not read: check-fixtures-libreoffice.py
+//   word95-xor.doc      ../doc/word95-000114.doc (a Word 95 file from GovDocs1)
+//                       with Word 6.0/95 encryption: the same XOR, from byte
+//                       0x34 of its one stream. Current Word cannot save
+//                       Word 95 files, so check-fixtures-libreoffice.py has
+//                       LibreOffice open it and xor.doc with the password.
 // agile.docx comes from msoffcrypto-tool (`OfficeFile.encrypt`). Check every
 // output with msoffcrypto-tool's decryptor (check-fixtures.py) before use:
 // this script shares nothing with the code under test but its primitives.
@@ -163,7 +168,8 @@ const XOR_MATRIX = [
 ];
 const PAD = [0xbb, 0xff, 0xff, 0xba, 0xff, 0xff, 0xb9, 0x80, 0x00, 0xbe, 0x0f, 0x00, 0xbf, 0x0f, 0x00];
 
-function xorDoc(): void {
+/** The verifier for the FIB's lKey and the obfuscation, for PASSWORD. */
+function xorCipher(): { lKey: number; obfuscate: (data: Buffer, keep: number) => Buffer } {
   const pw = [...PASSWORD].map((c) => c.charCodeAt(0));
   let key = INITIAL_CODE[pw.length - 1];
   let element = 0x68;
@@ -181,14 +187,18 @@ function xorDoc(): void {
     for (let i = keep; i < out.length; i++) if (out[i] !== 0 && out[i] !== array[i % 16]) out[i] ^= array[i % 16];
     return out;
   };
+  return { lKey: ((key << 16) | verifier) >>> 0, obfuscate };
+}
 
+function xorDoc(): void {
+  const { lKey, obfuscate } = xorCipher();
   const cfb = CFB.read(readFileSync(join(dir, "plain.doc")), { type: "buffer" });
   const stream = (path: string): Buffer => Buffer.from(CFB.find(cfb, path)!.content as Uint8Array);
   const word = stream("/WordDocument");
   const flags = word.readUInt16LE(0x0a);
   const tableName = flags & 0x0200 ? "1Table" : "0Table";
   word.writeUInt16LE(flags | 0x0100 | 0x8000, 0x0a);
-  word.writeUInt32LE(((key << 16) | verifier) >>> 0, 0x0e);
+  word.writeUInt32LE(lKey, 0x0e);
   const replace = (name: string, data: Buffer): void => {
     CFB.utils.cfb_del(cfb, "/" + name);
     CFB.utils.cfb_add(cfb, "/" + name, data);
@@ -201,7 +211,19 @@ function xorDoc(): void {
   writeFileSync(join(dir, "xor.doc"), CFB.write(cfb, { type: "buffer" }) as Buffer);
 }
 
+function word95XorDoc(): void {
+  const { lKey, obfuscate } = xorCipher();
+  const cfb = CFB.read(readFileSync(join(dir, "..", "doc", "word95-000114.doc")), { type: "buffer" });
+  const word = Buffer.from(CFB.find(cfb, "/WordDocument")!.content as Uint8Array);
+  word.writeUInt16LE(word.readUInt16LE(0x0a) | 0x0100, 0x0a);
+  word.writeUInt32LE(lKey, 0x0e);
+  CFB.utils.cfb_del(cfb, "/WordDocument");
+  CFB.utils.cfb_add(cfb, "/WordDocument", obfuscate(word, 0x34));
+  writeFileSync(join(dir, "word95-xor.doc"), CFB.write(cfb, { type: "buffer" }) as Buffer);
+}
+
 standardDocx();
 rc4Doc();
 cryptoApiDoc();
 xorDoc();
+word95XorDoc();

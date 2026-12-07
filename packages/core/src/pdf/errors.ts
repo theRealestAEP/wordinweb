@@ -16,8 +16,8 @@ export type PdfRenderErrorCode =
    * (RenderPdfOptions.password) or a wrong one. */
   | "password"
   /** The input is another format this renderer does not read, which the
-   * message names: a password-protected document it cannot decrypt (XOR
-   * obfuscation, Word 6.0/95 encryption), an RTF or PDF file, an
+   * message names: a password-protected document it cannot decrypt (an
+   * encryption algorithm it does not know), an RTF or PDF file, an
    * OpenDocument file. Nothing of it was read past its first bytes (a Word
    * 6.0-2003 .doc is read: doc/convert.ts). */
   | "unsupported_format"

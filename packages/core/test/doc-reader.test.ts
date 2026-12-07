@@ -322,7 +322,7 @@ describe("the .doc reader", () => {
     expect(() => docToDocx(ole("PowerPoint Document"))).toThrow(/unsupported format: a PowerPoint 97-2003 presentation/);
     expect(() => docToDocx(ole("Contents"))).toThrow(/unsupported format: an OLE compound file with no Word document/);
     expect(() => docToDocx(ole("EncryptedPackage"))).toThrow(/unsupported format: a password-protected document/);
-    // An encrypted Word 95 file: its FIB starts with 0xA5DC and nFib 0x68.
+    // An encrypted Word 95 file (its FIB starts with 0xA5DC and nFib 0x68) asks for its password.
     const word6 = bytes("parity-lists--v00.doc").slice();
     const streams = openDocStreams(word6);
     const at = findStream(word6, streams.wordDocument);
@@ -331,7 +331,7 @@ describe("the .doc reader", () => {
     word6[at + 2] = 0x68;
     word6[at + 3] = 0;
     word6[at + 0x0b] |= 0x01;
-    expect(() => docToDocx(word6)).toThrow(/unsupported format: a password-protected document \(Word 6\.0\/95 encryption\)/);
+    expect(() => docToDocx(word6)).toThrow(PasswordError);
     // An encrypted one: fEncrypted in the FIB's flags. It asks for the
     // password (encryption.test.ts opens real ones).
     const encrypted = bytes("parity-lists--v00.doc").slice();

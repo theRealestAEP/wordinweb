@@ -1,4 +1,4 @@
-// A password-encrypted Word 97-2003 .doc ([MS-DOC] 2.2.6.2, [MS-OFFCRYPTO]
+// A password-encrypted Word 6.0-2003 .doc ([MS-DOC] 2.2.6.2, [MS-OFFCRYPTO]
 // 2.3.5 and 2.3.6). The FIB's fEncrypted says so, and its lKey is the size
 // of the encryption header at the start of the Table stream. The WordDocument
 // stream after its first 68 bytes (the FibBase), the Table stream after the
@@ -100,6 +100,25 @@ function decryptStream(data: Uint8Array, keyFor: (block: number) => Uint8Array, 
     out.set(rc4(keyFor(at / BLOCK_SIZE), data.subarray(at, Math.min(at + BLOCK_SIZE, data.length))), at);
   }
   out.set(data.subarray(0, keep));
+  return out;
+}
+
+/** The bytes of a Word 6.0/95 FIB up to ccpText, which its encryption leaves as they are. */
+const WORD6_CLEAR_SIZE = 0x34;
+
+/**
+ * The WordDocument stream of an encrypted Word 6.0/95 .doc, decrypted, with
+ * fEncrypted cleared. Word 6.0 and Word 95 have one encryption: the XOR
+ * obfuscation that Word 97 kept (its lKey is the password verifier), from
+ * byte 0x34 of the one stream (as LibreOffice's ww8 filter reads it).
+ * Throws a PasswordError for a missing or wrong password.
+ */
+export function decryptWord6Stream(word: Uint8Array, password: string | undefined): Uint8Array {
+  if (word.length < WORD6_CLEAR_SIZE) throw new Error("damaged: the WordDocument stream is shorter than the FIB");
+  if (password === undefined) throw new PasswordError("required");
+  const array = xorArrayFor(password, u32(word, 0x0e));
+  const out = deobfuscate(word, array, WORD6_CLEAR_SIZE);
+  new DataView(out.buffer).setUint16(0x0a, u16(word, 0x0a) & ~0x0100, true);
   return out;
 }
 

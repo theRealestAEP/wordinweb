@@ -1,3 +1,6 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { strFromU8, unzipSync } from "fflate";
 import { DocxDocument } from "../src/docx.js";
@@ -32,14 +35,14 @@ describe("Word password hash", () => {
 
   it("spins the hash to the known answers", () => {
     const salt = Uint8Array.from({ length: 16 }, (_, i) => i);
-    for (const v of VECTORS) expect(base64(wordPasswordHash(v.password, v.algorithm, salt, v.spin))).toBe(v.hash);
+    for (const v of VECTORS) expect(base64(wordPasswordHash(v.password, v.algorithm, salt, v.spin, "documentProtection"))).toBe(v.hash);
   });
 
   it("verifies the ISO attribute form (w:algorithmName, w:hashValue, w:saltValue, w:spinCount)", () => {
     for (const v of VECTORS) {
       const attrs = { algorithmName: v.algorithm, hashValue: v.hash, saltValue: SALT, spinCount: String(v.spin) };
-      expect(verifyPasswordHash(attrs, v.password)).toBe(true);
-      expect(verifyPasswordHash(attrs, v.password + "x")).toBe(v.password.length >= 15);
+      expect(verifyPasswordHash(attrs, v.password, "documentProtection")).toBe(true);
+      expect(verifyPasswordHash(attrs, v.password + "x", "documentProtection")).toBe(v.password.length >= 15);
     }
   });
 
@@ -49,15 +52,15 @@ describe("Word password hash", () => {
         cryptProviderType: "rsaAES", cryptAlgorithmClass: "hash", cryptAlgorithmType: "typeAny",
         cryptAlgorithmSid: v.sid, cryptSpinCount: String(v.spin), hash: v.hash, salt: SALT,
       };
-      expect(verifyPasswordHash(attrs, v.password)).toBe(true);
-      expect(verifyPasswordHash(attrs, "wrong")).toBe(false);
+      expect(verifyPasswordHash(attrs, v.password, "documentProtection")).toBe(true);
+      expect(verifyPasswordHash(attrs, "wrong", "documentProtection")).toBe(false);
     }
   });
 
   it("passes any password when there is no hash, and fails a hash it cannot compute", () => {
-    expect(verifyPasswordHash({ edit: "readOnly", enforcement: "1" }, "anything")).toBe(true);
-    expect(verifyPasswordHash({ algorithmName: "WHIRLPOOL", hashValue: "AAAA", saltValue: SALT, spinCount: "1" }, "a")).toBe(false);
-    expect(verifyPasswordHash({ algorithmName: "SHA-1", hashValue: "AAAA", saltValue: SALT, spinCount: "99999999999" }, "a")).toBe(false);
+    expect(verifyPasswordHash({ edit: "readOnly", enforcement: "1" }, "anything", "documentProtection")).toBe(true);
+    expect(verifyPasswordHash({ algorithmName: "WHIRLPOOL", hashValue: "AAAA", saltValue: SALT, spinCount: "1" }, "a", "documentProtection")).toBe(false);
+    expect(verifyPasswordHash({ algorithmName: "SHA-1", hashValue: "AAAA", saltValue: SALT, spinCount: "99999999999" }, "a", "documentProtection")).toBe(false);
   });
 });
 
@@ -229,5 +232,68 @@ describe("untouched parts stay byte-identical", () => {
     expect(part(doc, "word/settings.xml")).toBe(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n<w:settings ${W_NS}>${settings}</w:settings>`);
     expect(part(doc, "docProps/core.xml")).toBe(CORE);
     expect(part(doc, "docProps/custom.xml")).toBe(custom);
+  });
+});
+
+// plain.docx protected and saved by Word for Mac 16.115 (AppleScript's
+// protect and save as), with the password "Password1" unless named.
+describe("protection that Word wrote", () => {
+  const fixtures = join(fileURLToPath(new URL(".", import.meta.url)), "fixtures", "encryption");
+  const word = (name: string, password?: string) => DocxDocument.load(new Uint8Array(readFileSync(join(fixtures, name))), { password });
+
+  it.each([
+    ["word-protect-readonly.docx", "readOnly"],
+    ["word-protect-comments.docx", "comments"],
+    ["word-protect-revisions.docx", "trackedChanges"],
+    ["word-protect-forms.docx", "forms"],
+  ] as const)("%s restricts editing to %s until the password stops it", (name, edit) => {
+    const doc = word(name);
+    expect(doc.documentProtection()).toEqual({ edit, enforced: true, hasPassword: true, formattingRestricted: false });
+    expect(doc.unprotectDocument("password1")).toBe(false);
+    expect(doc.documentProtection()?.enforced).toBe(true);
+    expect(doc.unprotectDocument("Password1")).toBe(true);
+    expect(reload(doc).documentProtection()).toEqual({ edit, enforced: false, hasPassword: false, formattingRestricted: false });
+  });
+
+  it("stops protection without a password when Word set none", () => {
+    const doc = word("word-protect-nopassword.docx");
+    expect(doc.documentProtection()).toEqual({ edit: "readOnly", enforced: true, hasPassword: false, formattingRestricted: false });
+    expect(doc.unprotectDocument()).toBe(true);
+  });
+
+  it("checks a non-ASCII password as Word hashed it", () => {
+    const doc = word("word-protect-unicode.docx");
+    expect(doc.unprotectDocument("Passwörd1")).toBe(false);
+    expect(doc.unprotectDocument("Pässwörd1")).toBe(true);
+  });
+
+  it("reads the password to modify and the read-only recommendation", () => {
+    const doc = word("word-write-password.docx");
+    expect(doc.writeProtection()).toEqual({ hasPassword: true, recommended: true });
+    expect(doc.checkWriteProtectionPassword("password1")).toBe(false);
+    expect(doc.checkWriteProtectionPassword("Password1")).toBe(true);
+  });
+
+  it("reads protection inside an encrypted package", () => {
+    const doc = word("word-protect-agile.docx", "Password1");
+    expect(doc.documentProtection()).toEqual({ edit: "readOnly", enforced: true, hasPassword: true, formattingRestricted: false });
+    expect(doc.unprotectDocument("Password1")).toBe(true);
+  });
+
+  it.each([
+    ["word-protect-readonly.doc", "readOnly"],
+    ["word-protect-comments.doc", "comments"],
+    ["word-protect-revisions.doc", "trackedChanges"],
+    ["word-protect-forms.doc", "forms"],
+  ] as const)("reads Restrict Editing from a Word 97-2003 .doc: %s allows %s, until its password stops it", (name, edit) => {
+    const doc = word(name);
+    expect(doc.documentProtection()).toEqual({ edit, enforced: true, hasPassword: true, formattingRestricted: false });
+    expect(doc.unprotectDocument("password1")).toBe(false);
+    expect(doc.unprotectDocument("Password1")).toBe(true);
+  });
+
+  it("reads a .doc's Restrict Editing without a password", () => {
+    expect(word("word-protect-nopassword.doc").documentProtection()).toEqual({ edit: "readOnly", enforced: true, hasPassword: false, formattingRestricted: false });
+    expect(word("plain.doc").documentProtection()).toBeNull();
   });
 });

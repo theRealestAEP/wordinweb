@@ -1,7 +1,9 @@
 // Password-encrypted documents. The fixtures in fixtures/encryption are
 // plain.docx and plain.doc encrypted with "Password1" by msoffcrypto-tool
 // (agile.docx) and by make-fixtures.ts (the others); check-fixtures.py
-// confirms each with msoffcrypto-tool's decryptor.
+// confirms each with msoffcrypto-tool's decryptor, and
+// check-fixtures-libreoffice.py the XOR ones with LibreOffice. The word-*
+// files are plain.docx saved with "Password1" by Word for Mac 16.115.
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -16,9 +18,11 @@ import { bytesSource } from "../src/stream/source.js";
 
 const fixtures = join(fileURLToPath(new URL(".", import.meta.url)), "fixtures", "encryption");
 const bytes = (name: string): Uint8Array => new Uint8Array(readFileSync(join(fixtures, name)));
+const WORD95 = join("..", "doc", "word95-000114.doc");
 const PASSWORD = "Password1";
 
 const documentXml = (doc: DocxDocument): string => strFromU8(unzipSync(doc.save())["word/document.xml"]);
+const documentText = (doc: DocxDocument): string => [...documentXml(doc).matchAll(/<w:t(?: [^>]*)?>([^<]*)<\/w:t>/g)].map((m) => m[1]).join("");
 
 function passwordError(open: () => unknown): PasswordError["reason"] | undefined {
   try {
@@ -33,6 +37,7 @@ function passwordError(open: () => unknown): PasswordError["reason"] | undefined
 describe("opening password-encrypted documents", () => {
   const plainDocx = documentXml(DocxDocument.load(bytes("plain.docx")));
   const plainDoc = documentXml(DocxDocument.load(bytes("plain.doc")));
+  const plainWord95 = documentXml(DocxDocument.load(bytes(WORD95)));
 
   it.each([
     ["agile.docx", plainDocx],
@@ -40,6 +45,7 @@ describe("opening password-encrypted documents", () => {
     ["rc4.doc", plainDoc],
     ["rc4-cryptoapi.doc", plainDoc],
     ["xor.doc", plainDoc],
+    ["word95-xor.doc", plainWord95],
   ])("%s needs the password, refuses a wrong one, and opens with the right one", (name, plain) => {
     expect(passwordError(() => DocxDocument.load(bytes(name)))).toBe("required");
     expect(passwordError(() => DocxDocument.load(bytes(name), { password: "password1" }))).toBe("incorrect");
@@ -48,9 +54,18 @@ describe("opening password-encrypted documents", () => {
     expect(doc.password).toBe(PASSWORD);
   });
 
+  it.each(["word-agile.docx", "word-rc4-cryptoapi.doc"])("%s, saved with a password by Word, opens with the password", (name) => {
+    expect(passwordError(() => DocxDocument.load(bytes(name)))).toBe("required");
+    expect(passwordError(() => DocxDocument.load(bytes(name), { password: "password1" }))).toBe("incorrect");
+    const doc = DocxDocument.load(bytes(name), { password: PASSWORD });
+    expect(documentText(doc)).toBe(documentText(DocxDocument.load(bytes("plain.docx"))));
+    expect(documentText(doc)).not.toBe("");
+  });
+
   it("knows an encrypted package from a plain one", () => {
     expect(isEncryptedPackage(bytes("agile.docx"))).toBe(true);
     expect(isEncryptedPackage(bytes("standard.docx"))).toBe(true);
+    expect(isEncryptedPackage(bytes("word-agile.docx"))).toBe(true);
     expect(isEncryptedPackage(bytes("plain.docx"))).toBe(false);
     expect(isEncryptedPackage(bytes("plain.doc"))).toBe(false);
   });

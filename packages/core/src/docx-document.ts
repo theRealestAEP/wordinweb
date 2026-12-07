@@ -2242,7 +2242,7 @@ export class DocxDocument {
       edit: opts.edit,
       ...(opts.formattingRestricted ? { formatting: "1" } : {}),
       enforcement: "1",
-      ...(opts.password ? passwordHashAttrs(opts.password) : {}),
+      ...(opts.password ? passwordHashAttrs(opts.password, "documentProtection") : {}),
     });
   }
 
@@ -2252,7 +2252,7 @@ export class DocxDocument {
   unprotectDocument(password?: string): boolean {
     const attrs = this.protectionAttrs("documentProtection");
     if (!attrs) return true;
-    if (!verifyPasswordHash(attrs, password ?? "")) return false;
+    if (!verifyPasswordHash(attrs, password ?? "", "documentProtection")) return false;
     this.setProtectionAttrs("documentProtection", {
       ...(attrs.edit !== undefined ? { edit: attrs.edit } : {}),
       ...(attrs.formatting !== undefined ? { formatting: attrs.formatting } : {}),
@@ -2277,7 +2277,7 @@ export class DocxDocument {
       opts && (opts.recommended || opts.password)
         ? {
             ...(opts.recommended ? { recommended: "1" } : {}),
-            ...(opts.password ? passwordHashAttrs(opts.password) : {}),
+            ...(opts.password ? passwordHashAttrs(opts.password, "writeProtection") : {}),
           }
         : null,
     );
@@ -2285,7 +2285,7 @@ export class DocxDocument {
 
   /** True when `password` is the password to modify, or when there is none. */
   checkWriteProtectionPassword(password: string): boolean {
-    return verifyPasswordHash(this.protectionAttrs("writeProtection") ?? {}, password);
+    return verifyPasswordHash(this.protectionAttrs("writeProtection") ?? {}, password, "writeProtection");
   }
 
   /** markedAsFinal(), read once: the editor asks before every edit, and the

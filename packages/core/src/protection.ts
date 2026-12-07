@@ -1,6 +1,7 @@
 import { sha1 } from "@noble/hashes/legacy";
 import { sha256, sha384, sha512 } from "@noble/hashes/sha2";
 import { randomBytes } from "@noble/hashes/utils";
+import { utf16le } from "./password.js";
 
 /**
  * Password verifiers of w:documentProtection (ECMA-376 Part 1 §17.15.1.29)
@@ -10,12 +11,15 @@ import { randomBytes } from "@noble/hashes/utils";
  * readable, and the hash only decides whether the application lets the user
  * stop the restriction.
  *
- * Word hashes a password in two stages. First it reduces the password to the
- * 32-bit key of the legacy binary format (ECMA-376 Part 4 §14.7.1; the low
- * word is the MS-OFFCRYPTO §2.3.7.1 XOR verifier and the high word the
- * §2.3.7.2 XOR key). Then it hashes the salt followed by that key written as
- * a UTF-16LE hex string, and re-hashes the result spinCount times with a
- * little-endian counter appended (MS-OI29500 §2.1.402 a, b, e). Both
+ * For w:documentProtection, Word hashes a password in two stages. First it
+ * reduces the password to the 32-bit key of the legacy binary format
+ * (ECMA-376 Part 4 §14.7.1; the low word is the MS-OFFCRYPTO §2.3.7.1 XOR
+ * verifier and the high word the §2.3.7.2 XOR key). Then it hashes the salt
+ * followed by that key written as a UTF-16LE hex string, and re-hashes the
+ * result spinCount times with a little-endian counter appended (MS-OI29500
+ * §2.1.402 a, b, e). For w:writeProtection, Word skips the first stage and
+ * hashes the password itself as UTF-16LE (found from files Word for Mac
+ * 16.115 saved: test/fixtures/encryption/word-write-password.docx). Both
  * attribute spellings carry this same value: the transitional one
  * (w:cryptAlgorithmSid, w:cryptSpinCount, w:hash, w:salt), which Word still
  * writes by default, and the ISO one (w:algorithmName, w:spinCount,
@@ -91,15 +95,30 @@ const HASH_OF_SID: Record<string, HashName> = { "4": "SHA-1", "12": "SHA-256", "
 /** Word accepts spin counts from 0 to 10,000,000 (MS-OI29500 §2.1.402 d). */
 const MAX_SPIN_COUNT = 10_000_000;
 
-/** The spun hash Word stores for `password`. */
-export function wordPasswordHash(password: string, algorithm: HashName, salt: Uint8Array, spinCount: number): Uint8Array {
+/** The element whose password a hash checks: Word hashes them differently. */
+export type HashedElement = "documentProtection" | "writeProtection";
+
+/** A legacy key as Word prints it to hash it: byte-reversed, upper-case hex. */
+function legacyKeyText(key: number): string {
+  return [0, 8, 16, 24].map((shift) => ((key >>> shift) & 0xff).toString(16).padStart(2, "0")).join("").toUpperCase();
+}
+
+/** The text Word hashes for `password` in `element`. */
+function hashedText(password: string, element: HashedElement): string {
+  return element === "documentProtection" ? legacyKeyText(legacyPasswordKey(password)) : password;
+}
+
+/** The spun hash Word stores for `password` in `element`. */
+export function wordPasswordHash(password: string, algorithm: HashName, salt: Uint8Array, spinCount: number, element: HashedElement): Uint8Array {
+  return spunHash(hashedText(password, element), algorithm, salt, spinCount);
+}
+
+function spunHash(text: string, algorithm: HashName, salt: Uint8Array, spinCount: number): Uint8Array {
   const hash = HASHES[algorithm];
-  // The key as Word prints it: byte-reversed, upper-case hex, UTF-16LE.
-  const key = legacyPasswordKey(password);
-  const hex = [0, 8, 16, 24].map((shift) => ((key >>> shift) & 0xff).toString(16).padStart(2, "0")).join("").toUpperCase();
-  const input = new Uint8Array(salt.length + hex.length * 2);
+  const encoded = utf16le(text);
+  const input = new Uint8Array(salt.length + encoded.length);
   input.set(salt);
-  for (let i = 0; i < hex.length; i++) input[salt.length + i * 2] = hex.charCodeAt(i);
+  input.set(encoded, salt.length);
 
   let digest = hash(input);
   const round = new Uint8Array(digest.length + 4);
@@ -126,7 +145,18 @@ function fromBase64(text: string): Uint8Array | null {
 
 /** The password attributes Word writes: SHA-512, a 16-byte random salt and
  * 100,000 spins, in Word's attribute order. Keys are local names. */
-export function passwordHashAttrs(password: string): Record<string, string> {
+export function passwordHashAttrs(password: string, element: HashedElement): Record<string, string> {
+  return hashAttrs(hashedText(password, element));
+}
+
+/** The w:documentProtection password attributes for a Word 97-2003 .doc's
+ * 32-bit protection key (the DOP's lKeyProtDoc), as Word writes them when it
+ * saves the .doc as .docx: the key is the password's first stage. */
+export function legacyKeyHashAttrs(key: number): Record<string, string> {
+  return hashAttrs(legacyKeyText(key));
+}
+
+function hashAttrs(text: string): Record<string, string> {
   const salt = randomBytes(16);
   const spinCount = 100000;
   return {
@@ -135,7 +165,7 @@ export function passwordHashAttrs(password: string): Record<string, string> {
     cryptAlgorithmType: "typeAny",
     cryptAlgorithmSid: "14",
     cryptSpinCount: String(spinCount),
-    hash: toBase64(wordPasswordHash(password, "SHA-512", salt, spinCount)),
+    hash: toBase64(spunHash(text, "SHA-512", salt, spinCount)),
     salt: toBase64(salt),
   };
 }
@@ -160,7 +190,7 @@ export function hasPasswordHash(attrs: Record<string, string | undefined>): bool
  * the restriction has no password. A hash this cannot compute (an algorithm
  * outside SHA-1/256/384/512, an out-of-range spin count) fails.
  */
-export function verifyPasswordHash(attrs: Record<string, string | undefined>, password: string): boolean {
+export function verifyPasswordHash(attrs: Record<string, string | undefined>, password: string, element: HashedElement): boolean {
   const stored = attrs.hashValue ?? attrs.hash;
   if (!stored) return true;
   const iso = attrs.hashValue !== undefined;
@@ -169,5 +199,5 @@ export function verifyPasswordHash(attrs: Record<string, string | undefined>, pa
   const spinCount = Number((iso ? attrs.spinCount : attrs.cryptSpinCount) ?? "0");
   if (!algorithm || !(algorithm in HASHES) || !salt) return false;
   if (!Number.isInteger(spinCount) || spinCount < 0 || spinCount > MAX_SPIN_COUNT) return false;
-  return toBase64(wordPasswordHash(password, algorithm as HashName, salt, spinCount)) === stored;
+  return toBase64(wordPasswordHash(password, algorithm as HashName, salt, spinCount, element)) === stored;
 }
