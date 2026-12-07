@@ -9,6 +9,7 @@ import {
 } from "./presence-cursors.js";
 import type { PresencePosition } from "@wordinweb/collab/client";
 import { PasswordPrompt } from "./password-prompt.js";
+import { ProtectionBar, blockedMessage, guardEdits, refusal } from "./protection.js";
 import {
   type SelectionSegment,
   collectRevisions,
@@ -245,6 +246,10 @@ import type {
   TableLookToggles,
   TablePropertiesPt,
   RevisionMeta,
+  DocumentProtection,
+  EditAction,
+  EditBlockReason,
+  EditRestriction,
 } from "@wordinweb/core";
 
 async function objectPoster(title: string, subtitle: string, glyph: string): Promise<Blob> {
@@ -757,6 +762,26 @@ export interface DocxViewApi {
   password(): string | undefined;
   /** Word's Encrypt with Password: saveFile() encrypts with `password`; an empty or undefined one removes it. */
   setPassword(password: string | undefined): void;
+  /** Why protection refuses `action` at the caret or selection, or null when
+   * it is allowed (DocxEditor.editBlockReason). Null in a view that cannot edit. */
+  editBlockReason(action?: EditAction): EditBlockReason | null;
+  /** Word's Restrict Editing state; null when the document has none. */
+  documentProtection(): DocumentProtection | null;
+  /** Start enforcing a Restrict Editing restriction, for every collaborator. */
+  protectDocument(opts: { edit: EditRestriction; formattingRestricted?: boolean; password?: string }): void;
+  /** Stop Protection. False when the password is wrong. */
+  unprotectDocument(password?: string): boolean;
+  /** The read-only recommendation and the password to modify; null when the document has neither. */
+  writeProtection(): { hasPassword: boolean; recommended: boolean } | null;
+  /** Set or remove the read-only recommendation and the password to modify. */
+  setWriteProtection(opts: { password?: string; recommended: boolean } | null): void;
+  /** Word's Mark as Final. */
+  markedAsFinal(): boolean;
+  setMarkedAsFinal(final: boolean): void;
+  /** Edit Anyway, or the password to modify: end the read-only session. False when the password is wrong. */
+  liftReadOnly(password?: string): boolean;
+  /** Open read-only, as the read-only recommendation asks. */
+  openReadOnly(): void;
   /** Page count after the latest layout. */
   pageCount(): number;
   /**
@@ -1222,6 +1247,16 @@ export function DocxView({
   const [passwordPrompt, setPasswordPrompt] = useState<{ source: DocxViewProps["source"]; reason: PasswordError["reason"] } | null>(null);
   const password = unlock?.source === source ? unlock.password : undefined;
   const [layoutBusy, setLayoutBusy] = useState(false);
+  // The editing view's API for the protection bar, and the message of the
+  // last edit protection refused.
+  const [protectionApi, setProtectionApi] = useState<DocxViewApi | null>(null);
+  const [blocked, setBlocked] = useState<string | null>(null);
+  const blockedTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const showBlocked = useCallback((reason: EditBlockReason) => {
+    setBlocked(blockedMessage(reason));
+    clearTimeout(blockedTimer.current);
+    blockedTimer.current = setTimeout(() => setBlocked(null), 4000);
+  }, []);
   // Fit-to-width scale (page-width / container-width) recomputed on resize, and
   // the compact-chrome flag. The effective zoom driven into the renderer caps
   // the fit at the user's zoom so a roomy desktop viewport stays at 100%.
@@ -1963,22 +1998,31 @@ export function DocxView({
         };
         editor = new DocxEditor(editorConfig);
         editor.attach();
+        const refuseComment = () => {
+          const reason = editor ? refusal(editor, "comment") : null;
+          if (reason) showBlocked(reason);
+          return reason !== null;
+        };
         onDeleteComment = (id) => {
+          if (refuseComment()) return;
           if (collabDocOp(() => ({ kind: "deleteComment", commentId: id }))) return;
           history.checkpoint();
           if (deleteComment(doc, id)) pages = rerender(doc);
         };
         onResolveComment = (id, resolved) => {
+          if (refuseComment()) return;
           if (collabDocOp(() => ({ kind: "resolveComment", commentId: id, resolved, paraId: hex8() }))) return;
           history.checkpoint();
           if (setCommentResolved(doc, id, resolved)) pages = rerender(doc);
         };
         onEditComment = (id, text) => {
+          if (refuseComment()) return;
           if (collabDocOp(() => ({ kind: "editComment", commentId: id, text }))) return;
           history.checkpoint();
           if (editCommentText(doc, id, text)) pages = rerender(doc);
         };
         onReplyComment = (id, text) => {
+          if (refuseComment()) return;
           if (collabDocOp(() => ({
             kind: "replyComment", parentId: id, text, author: commentAuthor,
             initials: commentAuthor.split(/\s+/).map((part) => part[0] ?? "").join("").slice(0, 2).toUpperCase() || undefined,
@@ -3909,6 +3953,16 @@ export function DocxView({
           setPassword: (value) => {
             doc.password = value || undefined;
           },
+          editBlockReason: (action) => editor?.editBlockReason(action) ?? null,
+          documentProtection: () => doc.documentProtection(),
+          protectDocument: (opts) => editor?.protectDocument(opts),
+          unprotectDocument: (pw) => editor?.unprotectDocument(pw) ?? false,
+          writeProtection: () => doc.writeProtection(),
+          setWriteProtection: (opts) => editor?.setWriteProtection(opts),
+          markedAsFinal: () => doc.markedAsFinal(),
+          setMarkedAsFinal: (final) => editor?.setMarkedAsFinal(final),
+          liftReadOnly: (pw) => editor?.liftReadOnly(pw) ?? false,
+          openReadOnly: () => editor?.openReadOnly(),
           setSuggesting: (on, author) => editor?.setSuggesting(on, author ?? commentAuthor),
           isSuggesting: () => editor?.isSuggesting() ?? false,
           // The editor re-renders through host.rerender (which updates pages).
@@ -3963,7 +4017,9 @@ export function DocxView({
             return "revealed";
           },
         };
+        if (editor) guardEdits(api, editor, showBlocked);
         apiRef.current = api;
+        setProtectionApi(editor ? api : null);
         onReady?.(api);
       }
       // Live zoom updates: re-paint pages at the new scale in place. Reads doc
@@ -4168,6 +4224,7 @@ export function DocxView({
           </div>
         </div>
       )}
+      {editable && protectionApi && <ProtectionBar api={protectionApi} blocked={blocked} />}
       <div
         ref={containerRef}
         className={className}
