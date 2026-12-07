@@ -4,6 +4,7 @@ export { parseXml, localName, child, children, attr } from "./xml.js";
 export type { XmlElement } from "./xml.js";
 export { Package, resolvePartPath, FIXED_ZIP_MTIME } from "./zip.js";
 export { DocxDocument } from "./docx.js";
+export type { DocumentProtection, EditRestriction, ProtectionElement } from "./docx.js";
 export { docToDocx } from "./doc/hooks.js";
 export type { ConvertHooks } from "./doc/convert.js";
 export { isWordDocumentFile } from "./doc/streams.js";

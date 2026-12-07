@@ -5,7 +5,7 @@ import { docPackageFiles } from "./doc/hooks.js";
 import { isOleFile } from "./doc/streams.js";
 import { isOldWordFile, oldWordPackageFiles } from "./oldword/hooks.js";
 
-export type { FromFilesOptions, NotePart } from "./docx-document.js";
+export type { DocumentProtection, EditRestriction, FromFilesOptions, NotePart, ProtectionElement } from "./docx-document.js";
 
 /** Word documents, including binary .doc and the oldest Word formats. */
 export class DocxDocument extends DocxOnlyDocument {
