@@ -3,6 +3,7 @@ import { normalizeStrictPackage } from "./strict.js";
 import { XmlElement, parseXml, serializeXml, child, children, intAttr, onOff, attr, localName, cyrb53 } from "./xml.js";
 import { strFromU8, strToU8, zip, zipSync } from "fflate";
 import { pxToTwips, twipsToPx } from "./units.js";
+import { hasPasswordHash, passwordHashAttrs, verifyPasswordHash } from "./protection.js";
 import {
   Block,
   DocComment,
@@ -187,6 +188,32 @@ export interface FromFilesOptions {
    * color, red, so that no color tells one author from another (print
    * without authors). Default true. */
   revisionAuthors?: boolean;
+}
+
+/** What an enforced w:documentProtection lets the user edit (ST_DocProtect,
+ * §17.18.21). */
+export type EditRestriction = "none" | "readOnly" | "comments" | "trackedChanges" | "forms";
+
+const EDIT_RESTRICTIONS: readonly EditRestriction[] = ["none", "readOnly", "comments", "trackedChanges", "forms"];
+
+export interface DocumentProtection {
+  edit: EditRestriction;
+  enforced: boolean;
+  /** False when anyone can stop the protection. */
+  hasPassword: boolean;
+  /** w:formatting: direct formatting and locked styles are refused. */
+  formattingRestricted: boolean;
+}
+
+/** The two settings.xml elements that carry a password verifier. */
+export type ProtectionElement = "documentProtection" | "writeProtection";
+
+const CUSTOM_PROPERTIES_PART = "docProps/custom.xml";
+const CUSTOM_PROPERTIES_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/custom-properties";
+
+/** An ST_OnOff attribute value (§22.9.2.7); absent is off. */
+function attrOn(value: string | undefined): boolean {
+  return value !== undefined && value !== "0" && value !== "false" && value !== "off";
 }
 
 /** Word's "by author" revision colors, in the order it gives them out. */
@@ -2165,6 +2192,179 @@ export class DocxDocument {
     (this as { evenAndOddHeaders: boolean }).evenAndOddHeaders = enabled;
   }
 
+  /** The local-name → value attributes of w:documentProtection (§17.15.1.29)
+   * or w:writeProtection (§17.15.1.93), in file order; null when the element
+   * is absent. With setProtectionAttrs this is the form a protection change
+   * travels in between collaborators: a hash, never a password. */
+  protectionAttrs(element: ProtectionElement): Record<string, string> | null {
+    const el = child(this.settingsRoot, element);
+    if (!el) return null;
+    return Object.fromEntries(Object.entries(el.attrs).map(([name, value]) => [localName(name), value]));
+  }
+
+  /** Replace one protection element's attributes; null removes the element.
+   * False when the element already reads that way. */
+  setProtectionAttrs(element: ProtectionElement, attrs: Record<string, string> | null): boolean {
+    if (JSON.stringify(this.protectionAttrs(element)) === JSON.stringify(attrs)) return false;
+    const before = DocxDocument.SETTINGS_BEFORE_EVEN_AND_ODD;
+    this.setSettingsElement(
+      element,
+      // w:writeProtection opens CT_Settings (§17.15.1.78).
+      element === "writeProtection" ? [] : before.slice(0, before.indexOf("documentProtection")),
+      attrs && {
+        name: `w:${element}`,
+        attrs: Object.fromEntries(Object.entries(attrs).map(([name, value]) => [`w:${name}`, value])),
+        children: [],
+        text: "",
+      },
+    );
+    return true;
+  }
+
+  /** Word's Restrict Editing state (w:documentProtection, §17.15.1.29); null
+   * when the document has none. */
+  documentProtection(): DocumentProtection | null {
+    const attrs = this.protectionAttrs("documentProtection");
+    if (!attrs) return null;
+    return {
+      edit: EDIT_RESTRICTIONS.find((edit) => edit === attrs.edit) ?? "none",
+      // Word enforces when w:enforcement is missing (MS-OI29500 §2.1.402 c).
+      enforced: attrs.enforcement === undefined || attrOn(attrs.enforcement),
+      hasPassword: hasPasswordHash(attrs),
+      formattingRestricted: attrOn(attrs.formatting),
+    };
+  }
+
+  /** Start enforcing protection, as Word's "Yes, Start Enforcing Protection"
+   * does. With no password anyone can stop it. */
+  protectDocument(opts: { edit: EditRestriction; formattingRestricted?: boolean; password?: string }): void {
+    this.setProtectionAttrs("documentProtection", {
+      edit: opts.edit,
+      ...(opts.formattingRestricted ? { formatting: "1" } : {}),
+      enforcement: "1",
+      ...(opts.password ? passwordHashAttrs(opts.password, "documentProtection") : {}),
+    });
+  }
+
+  /** Stop enforcing protection. False when the password is wrong; nothing
+   * changes then. Word keeps the element with w:enforcement="0" and drops
+   * the hash, so the chosen restriction is remembered. */
+  unprotectDocument(password?: string): boolean {
+    const attrs = this.protectionAttrs("documentProtection");
+    if (!attrs) return true;
+    if (!verifyPasswordHash(attrs, password ?? "", "documentProtection")) return false;
+    this.setProtectionAttrs("documentProtection", {
+      ...(attrs.edit !== undefined ? { edit: attrs.edit } : {}),
+      ...(attrs.formatting !== undefined ? { formatting: attrs.formatting } : {}),
+      enforcement: "0",
+    });
+    return true;
+  }
+
+  /** Word's "Always Open Read-Only" and "password to modify"
+   * (w:writeProtection, §17.15.1.93); null when the document has neither. */
+  writeProtection(): { hasPassword: boolean; recommended: boolean } | null {
+    const attrs = this.protectionAttrs("writeProtection");
+    if (!attrs) return null;
+    return { hasPassword: hasPasswordHash(attrs), recommended: attrOn(attrs.recommended) };
+  }
+
+  /** Set the whole write-protection state; null (or neither a password nor
+   * the recommendation) removes it. */
+  setWriteProtection(opts: { password?: string; recommended: boolean } | null): void {
+    this.setProtectionAttrs(
+      "writeProtection",
+      opts && (opts.recommended || opts.password)
+        ? {
+            ...(opts.recommended ? { recommended: "1" } : {}),
+            ...(opts.password ? passwordHashAttrs(opts.password, "writeProtection") : {}),
+          }
+        : null,
+    );
+  }
+
+  /** True when `password` is the password to modify, or when there is none. */
+  checkWriteProtectionPassword(password: string): boolean {
+    return verifyPasswordHash(this.protectionAttrs("writeProtection") ?? {}, password, "writeProtection");
+  }
+
+  /** markedAsFinal(), read once: the editor asks before every edit, and the
+   * custom-properties part can be large. */
+  private finalMark: boolean | null = null;
+
+  /** Word's Mark as Final: the _MarkAsFinal custom property. Word opens such
+   * a document read-only until the user chooses Edit Anyway. */
+  markedAsFinal(): boolean {
+    if (this.finalMark === null) {
+      const custom = this.readXmlOptional(CUSTOM_PROPERTIES_PART);
+      const property = custom?.children.find((p) => p.attrs.name === "_MarkAsFinal");
+      this.finalMark = property?.children[0]?.text === "true";
+    }
+    return this.finalMark;
+  }
+
+  /** Mark as Final as Word writes it: the _MarkAsFinal boolean in
+   * docProps/custom.xml, and cp:contentStatus "Final" in docProps/core.xml
+   * when the package has that part. False when nothing changes. */
+  setMarkedAsFinal(final: boolean): boolean {
+    if (final === this.markedAsFinal()) return false;
+    const raw = this.pkg.raw();
+    const custom = this.readXmlOptional(CUSTOM_PROPERTIES_PART) ?? {
+      name: "Properties",
+      attrs: {
+        xmlns: "http://schemas.openxmlformats.org/officeDocument/2006/custom-properties",
+        "xmlns:vt": "http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes",
+      },
+      children: [],
+      text: "",
+    };
+    custom.children = custom.children.filter((p) => p.attrs.name !== "_MarkAsFinal");
+    if (final) {
+      // Property ids start at 2 (ECMA-376 Part 1 §22.3.2.2).
+      const pid = Math.max(1, ...custom.children.map((p) => Number(p.attrs.pid) || 0)) + 1;
+      custom.children.push({
+        name: "property",
+        attrs: { fmtid: "{D5CDD505-2E9C-101B-9397-08002B2CF9AE}", pid: String(pid), name: "_MarkAsFinal" },
+        children: [{ name: "vt:bool", attrs: {}, children: [], text: "true" }],
+        text: "",
+      });
+    }
+    raw[CUSTOM_PROPERTIES_PART] = strToU8(serializeXml(custom, true));
+    this.finalMark = final;
+
+    // The part needs its package relationship; save() adds the content type.
+    const rels = this.readXmlOptional("_rels/.rels");
+    if (rels && !rels.children.some((r) => r.attrs.Type === CUSTOM_PROPERTIES_REL)) {
+      const ids = new Set(rels.children.map((r) => r.attrs.Id));
+      let n = 1;
+      while (ids.has(`rId${n}`)) n++;
+      rels.children.push({
+        name: "Relationship",
+        attrs: { Id: `rId${n}`, Type: CUSTOM_PROPERTIES_REL, Target: CUSTOM_PROPERTIES_PART },
+        children: [],
+        text: "",
+      });
+      raw["_rels/.rels"] = strToU8(serializeXml(rels, true));
+    }
+
+    const core = this.coreProperties;
+    if (core) {
+      const status = child(core, "contentStatus");
+      if (final && status) status.text = "Final";
+      else if (final) core.children.push({ name: "cp:contentStatus", attrs: {}, children: [], text: "Final" });
+      else if (status?.text === "Final") core.children.splice(core.children.indexOf(status), 1);
+      raw["docProps/core.xml"] = strToU8(serializeXml(core, true));
+    }
+    return true;
+  }
+
+  /** True when the style is locked (w:locked, §17.7.4.7): while formatting
+   * restrictions are enforced, Word does not let it be applied. */
+  isStyleLocked(styleId: string): boolean {
+    const style = this.stylesRoot?.children.find((s) => attr(s, "styleId") === styleId);
+    return onOff(child(style, "locked")) === true;
+  }
+
   /** Register settings.xml in document.xml.rels and [Content_Types].xml when
    * the package was born without it (a minimal document). */
   private registerSettingsPart(): void {
@@ -2597,7 +2797,16 @@ export class DocxDocument {
     this.dropOrphanChartParts(files);
     if (this.relsRoot) this.writeModeledXml(files, this.relsPath, this.relsRoot);
     if (this.contentTypesRoot) this.writeModeledXml(files, "[Content_Types].xml", this.contentTypesRoot);
-    return files;
+    // Name order, [Content_Types].xml first. The order parts went into the
+    // raw map depends on each copy's history (the client that made an edit can
+    // hold header and settings parts there that the other clients add only
+    // here), and collab copies of one document must save the same bytes.
+    const ordered: Record<string, Uint8Array> = {};
+    const names = Object.keys(files).sort((a, b) =>
+      a === "[Content_Types].xml" ? -1 : b === "[Content_Types].xml" ? 1 : a < b ? -1 : a > b ? 1 : 0,
+    );
+    for (const name of names) ordered[name] = files[name];
+    return ordered;
   }
 
   /**

@@ -201,7 +201,8 @@ export function LocalEditor({
     if (!a || !dirtyRef.current) return;
     dirtyRef.current = false;
     try {
-      await withDeadline(store.put(localBundle(LOCAL_AUTOSAVE_KEY, a.save())));
+      // saveFile(): a document with a password stays encrypted in browser storage.
+      await withDeadline(store.put(localBundle(LOCAL_AUTOSAVE_KEY, a.saveFile())));
       setPersistError(null);
     } catch {
       dirtyRef.current = true;
@@ -249,7 +250,7 @@ export function LocalEditor({
     // blanking is ABORTED: proceeding would let the next autosave overwrite
     // the slot, and the banner + Download are the only honest exits then.
     const archive = apiRef.current
-      ? store.put(localBundle(localDocKey(Date.now()), apiRef.current.save()))
+      ? store.put(localBundle(localDocKey(Date.now()), apiRef.current.saveFile()))
       : Promise.resolve();
     void archive
       .then(() => {
@@ -339,7 +340,7 @@ export function LocalEditor({
   /** FILE MENU — Download. The edited bytes, under the name they came in as. */
   const downloadDocument = () => {
     if (!api) return;
-    const blob = new Blob([api.save() as BlobPart], {
+    const blob = new Blob([api.saveFile() as BlobPart], {
       type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     });
     const a = document.createElement("a");
@@ -356,6 +357,9 @@ export function LocalEditor({
   /** The last go-live failure, shown in the reopened modal. */
   const [goError, setGoError] = useState<string | null>(null);
 
+  /** Read on each render; opening the share modal renders it fresh. */
+  const encrypted = api?.password() !== undefined;
+
   const phaseCopy: Record<GoLivePhase, string> = {
     encrypt: "Encrypting…",
     upload: "Uploading…",
@@ -365,7 +369,7 @@ export function LocalEditor({
     // A code is REQUIRED (owner's call): a shared link is a capability, and
     // this is the second factor that keeps a link on its own from being one.
     // The button is disabled without it; this guard covers the Enter key.
-    if (!api || !code.trim()) return;
+    if (!api || !code.trim() || api.password() !== undefined) return;
     setGoing(true);
     setGoError(null);
     setModalOpen(false);
@@ -569,6 +573,7 @@ export function LocalEditor({
           }}
           onLoad={() => setLoading(null)}
           onError={() => setLoading(null)}
+          onPasswordRequired={() => setLoading(null)}
           onMissingFonts={setMissingFonts}
         />
       </div>
@@ -584,6 +589,12 @@ export function LocalEditor({
             <p>
               WordInWeb encrypts this document in your browser. The server only relays encrypted edits.
             </p>
+            {encrypted && (
+              <p data-testid="golive-encrypted" style={{ background: "#fff3cd", padding: "6px 10px", borderRadius: 6 }}>
+                This document has a password. As in Word, a password-encrypted document cannot be edited together.
+                Remove the password (Review &gt; Encrypt) to share it.
+              </p>
+            )}
             {goError && (
               <p data-testid="golive-error" style={{ background: "#f8d7da", padding: "6px 10px", borderRadius: 6 }}>
                 {goError}
@@ -617,7 +628,7 @@ export function LocalEditor({
               {/* REQUIRED, and the empty field is the whole enforcement: no
                   minimum, no strength rules, no suggestions. Whatever they
                   type is the code. */}
-              <button data-testid="start-collab" disabled={going || !code.trim()} onClick={startCollab}>
+              <button data-testid="start-collab" disabled={going || !code.trim() || encrypted} onClick={startCollab}>
                 {going ? "Starting…" : "Start collaboration"}
               </button>
             </div>

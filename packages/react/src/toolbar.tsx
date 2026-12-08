@@ -24,6 +24,7 @@ import {
   matchCombo,
   type HostShortcutSection,
   type KeyCombo,
+  type EditRestriction,
 } from "@wordinweb/core";
 import { planRibbon, type RibbonItem } from "./ribbon-layout.js";
 import { RASTER_IMAGE_ACCEPT, type DocxViewApi } from "./index.js";
@@ -6331,7 +6332,223 @@ function ReviewTab({
       <FindReplaceMenu api={api} />
       <Sep />
       <CompareEntry api={api} />
+      <Sep />
+      <EncryptDialog api={api} />
+      <RestrictEditingDialog api={api} />
+      <WriteProtectionDialog api={api} />
+      <Btn
+        label="Mark as Final"
+        title={api?.markedAsFinal() ? "Remove the Marked as Final status" : "Mark the document as final, so it opens read-only"}
+        active={api?.markedAsFinal() ?? false}
+        onClick={() => api?.setMarkedAsFinal(!api.markedAsFinal())}
+      />
     </>
+  );
+}
+
+const EDIT_RESTRICTION_OPTIONS = [
+  { value: "readOnly", label: "No changes (Read only)" },
+  { value: "trackedChanges", label: "Tracked changes" },
+  { value: "comments", label: "Comments" },
+  { value: "forms", label: "Filling in forms" },
+];
+
+/**
+ * Word's Restrict Editing pane as a dialog: the kind of editing allowed,
+ * the formatting limit and an optional password, then Start Enforcing
+ * Protection. While protection is on, the dialog stops it.
+ */
+function RestrictEditingDialog({ api }: { api: DocxViewApi | null }) {
+  const [open, setOpen] = useState(false);
+  const [edit, setEdit] = useState("readOnly");
+  const [formatting, setFormatting] = useState(false);
+  const [password, setPassword] = useState("");
+  const [confirm, setConfirm] = useState("");
+  const [wrong, setWrong] = useState(false);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const close = useCallback(() => setOpen(false), []);
+  const protection = api?.documentProtection() ?? null;
+  const enforced = protection?.enforced ?? false;
+  const mismatch = !enforced && password !== confirm;
+  const apply = () => {
+    if (!api || mismatch) return;
+    if (enforced) {
+      if (!api.unprotectDocument(password)) {
+        setWrong(true);
+        return;
+      }
+    } else {
+      api.protectDocument({ edit: edit as EditRestriction, formattingRestricted: formatting, password: password || undefined });
+    }
+    setOpen(false);
+  };
+  return (
+    <span style={{ display: "contents" }}>
+      <Btn
+        label="Restrict Editing"
+        title={enforced ? "Editing is restricted. Stop the protection" : "Restrict the kinds of edits people can make"}
+        active={open || enforced}
+        buttonRef={triggerRef}
+        onClick={() => {
+          setEdit(protection && protection.edit !== "none" ? protection.edit : "readOnly");
+          setFormatting(protection?.formattingRestricted ?? false);
+          setPassword("");
+          setConfirm("");
+          setWrong(false);
+          setOpen(!open);
+        }}
+      />
+      {open && (
+        <AnchoredDialog
+          anchorRef={triggerRef}
+          title={enforced ? "Stop Protection" : "Restrict Editing"}
+          width={300}
+          onClose={close}
+          onApply={apply}
+          applyDisabled={mismatch}
+        >
+          {enforced ? (
+            protection?.hasPassword ? (
+              <label style={dialogFieldRow}>
+                <span>Password</span>
+                <input data-dxw-field="" type="password" aria-label="Password" autoComplete="current-password" value={password} onChange={(event) => { setPassword(event.target.value); setWrong(false); }} style={dialogInput} />
+              </label>
+            ) : (
+              <span style={{ fontSize: 12 }}>Apply stops the protection.</span>
+            )
+          ) : (
+            <>
+              <label style={dialogFieldRow}>
+                <span>Allow only</span>
+                <ToolbarMenuSelect variant="field" ariaLabel="Allow only this type of editing" value={edit} options={EDIT_RESTRICTION_OPTIONS} onChange={setEdit} />
+              </label>
+              <ToolbarCheckbox label="Limit formatting to a selection of styles" checked={formatting} onChange={setFormatting} />
+              <label style={dialogFieldRow}>
+                <span>Password</span>
+                <input data-dxw-field="" type="password" aria-label="Password (optional)" placeholder="Optional" autoComplete="new-password" value={password} onChange={(event) => setPassword(event.target.value)} style={dialogInput} />
+              </label>
+              <label style={dialogFieldRow}>
+                <span>Reenter</span>
+                <input data-dxw-field="" type="password" aria-label="Reenter password" autoComplete="new-password" value={confirm} onChange={(event) => setConfirm(event.target.value)} style={dialogInput} />
+              </label>
+            </>
+          )}
+          {(wrong || mismatch) && (
+            <span style={{ fontSize: 11, color: "#b00020" }}>{wrong ? "The password is incorrect." : "The passwords are not the same."}</span>
+          )}
+        </AnchoredDialog>
+      )}
+    </span>
+  );
+}
+
+/**
+ * Word's password to modify and Read-only recommended (Save As > Tools >
+ * General Options). The stored password is a hash, so the dialog cannot show
+ * it: an empty password removes it.
+ */
+function WriteProtectionDialog({ api }: { api: DocxViewApi | null }) {
+  const [open, setOpen] = useState(false);
+  const [password, setPassword] = useState("");
+  const [confirm, setConfirm] = useState("");
+  const [recommended, setRecommended] = useState(false);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const close = useCallback(() => setOpen(false), []);
+  const current = api?.writeProtection() ?? null;
+  const mismatch = password !== confirm;
+  const apply = () => {
+    if (mismatch) return;
+    api?.setWriteProtection(password || recommended ? { password: password || undefined, recommended } : null);
+    setOpen(false);
+  };
+  return (
+    <span style={{ display: "contents" }}>
+      <Btn
+        label="Read-Only"
+        title="Set a password to modify, or recommend that the document opens read-only"
+        active={open || current !== null}
+        buttonRef={triggerRef}
+        onClick={() => {
+          setPassword("");
+          setConfirm("");
+          setRecommended(current?.recommended ?? false);
+          setOpen(!open);
+        }}
+      />
+      {open && (
+        <AnchoredDialog anchorRef={triggerRef} title="Password to Modify" width={300} onClose={close} onApply={apply} applyDisabled={mismatch}>
+          <label style={dialogFieldRow}>
+            <span>Password</span>
+            <input data-dxw-field="" type="password" aria-label="Password to modify" autoComplete="new-password" value={password} onChange={(event) => setPassword(event.target.value)} style={dialogInput} />
+          </label>
+          <label style={dialogFieldRow}>
+            <span>Reenter</span>
+            <input data-dxw-field="" type="password" aria-label="Reenter password to modify" autoComplete="new-password" value={confirm} onChange={(event) => setConfirm(event.target.value)} style={dialogInput} />
+          </label>
+          <ToolbarCheckbox label="Read-only recommended" checked={recommended} onChange={setRecommended} />
+          <span style={{ fontSize: 11, color: mismatch ? "#b00020" : T.muted }}>
+            {mismatch
+              ? "The passwords are not the same."
+              : current?.hasPassword
+                ? "A password to modify is set. Leave the password empty to remove it."
+                : "People who do not know the password can open the document read-only."}
+          </span>
+        </AnchoredDialog>
+      )}
+    </span>
+  );
+}
+
+/**
+ * Word's Encrypt Document dialog (File > Info > Protect Document > Encrypt
+ * with Password): the password a downloaded file opens with, typed twice.
+ * An empty password removes the encryption, as in Word.
+ */
+function EncryptDialog({ api }: { api: DocxViewApi | null }) {
+  const [open, setOpen] = useState(false);
+  const [password, setPassword] = useState("");
+  const [confirm, setConfirm] = useState("");
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const close = useCallback(() => setOpen(false), []);
+  const encrypted = api?.password() !== undefined;
+  const mismatch = password !== confirm;
+  const apply = () => {
+    if (mismatch) return;
+    api?.setPassword(password || undefined);
+    setOpen(false);
+  };
+  return (
+    <span style={{ display: "contents" }}>
+      <Btn
+        label={encrypted ? "Encrypted" : "Encrypt"}
+        title={encrypted ? "The downloaded file needs a password to open. Change or remove it" : "Require a password to open the downloaded file"}
+        active={open || encrypted}
+        buttonRef={triggerRef}
+        onClick={() => {
+          const current = api?.password() ?? "";
+          setPassword(current);
+          setConfirm(current);
+          setOpen(!open);
+        }}
+      />
+      {open && (
+        <AnchoredDialog anchorRef={triggerRef} title="Encrypt with Password" width={268} onClose={close} onApply={apply} applyDisabled={mismatch}>
+          <label style={dialogFieldRow}>
+            <span>Password</span>
+            <input data-dxw-field="" type="password" aria-label="Password" autoComplete="new-password" value={password} onChange={(event) => setPassword(event.target.value)} style={dialogInput} />
+          </label>
+          <label style={dialogFieldRow}>
+            <span>Reenter</span>
+            <input data-dxw-field="" type="password" aria-label="Reenter password" autoComplete="new-password" value={confirm} onChange={(event) => setConfirm(event.target.value)} style={dialogInput} />
+          </label>
+          <span style={{ fontSize: 11, color: mismatch ? "#b00020" : T.muted }}>
+            {mismatch
+              ? "The passwords are not the same."
+              : "Caution: a lost or forgotten password cannot be recovered. Leave the password empty to remove the encryption."}
+          </span>
+        </AnchoredDialog>
+      )}
+    </span>
   );
 }
 
@@ -7080,11 +7297,13 @@ export function DocxToolbar({
     restoreSelection();
     const live = api?.getSelectionFormat() ?? null;
     const next = typeof patch === "function" ? patch(live) : patch;
+    // Document protection refuses the format and the view shows why.
+    const refused = api?.editBlockReason("formatting") != null;
     api?.applyFormat(next);
     // Show what the user just asked for rather than what the engine can answer
     // this instant, so the button's own highlight is right between the click
     // and the engine catching up. A later selectionchange re-reads the truth.
-    setFmt(live ? { ...live, ...appliedRunFormat(next) } : null);
+    if (!refused) setFmt(live ? { ...live, ...appliedRunFormat(next) } : null);
   };
 
   // Home-tab controls as ordered groups so the low-frequency ones can fold into
@@ -7759,7 +7978,7 @@ export function DocxToolbar({
           <Btn buttonRef={helpTrigger} label="Help" title={`Help and keyboard shortcuts (${shortcut("/")})`} onClick={() => setHelpOpen(true)} />
         )}
         {on("download") && onSave && (
-          <Btn label="Download" title="Save edited .docx" onClick={() => api && onSave(api.save())} />
+          <Btn label="Download" title="Save edited .docx" onClick={() => api && onSave(api.saveFile())} />
         )}
       </div>
       {/*

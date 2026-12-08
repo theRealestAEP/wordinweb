@@ -41,8 +41,8 @@ export function docHooks(reader: DocReader, writeMedia?: (name: string, image: A
 }
 
 /** A Word 97-2003 .doc as a .docx package's parts, with everything every reader adds. */
-export function docPackageFiles(bytes: Uint8Array, writeMedia?: (name: string, image: ArtImage, size: number) => void): Record<string, Uint8Array> {
-  const reader = openDoc(bytes);
+export function docPackageFiles(bytes: Uint8Array, writeMedia?: (name: string, image: ArtImage, size: number) => void, password?: string): Record<string, Uint8Array> {
+  const reader = openDoc(bytes, password);
   return convertDoc(reader, docHooks(reader, writeMedia));
 }
 

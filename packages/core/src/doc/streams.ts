@@ -4,6 +4,7 @@
 // which) and an optional Data stream (pictures, large property sets).
 import * as CFB from "cfb";
 import { u16 } from "./bytes.js";
+import { decryptDocStreams, decryptWord6Stream } from "./decrypt.js";
 
 export interface DocStreams {
   wordDocument: Uint8Array;
@@ -31,12 +32,23 @@ export function isWordDocumentFile(bytes: Uint8Array): boolean {
   }
 }
 
+/** Whether `bytes` are a Word 6.0-2003 .doc saved with a password (fEncrypted, [MS-DOC] 2.5.2). */
+export function isEncryptedDoc(bytes: Uint8Array): boolean {
+  if (!isOleFile(bytes)) return false;
+  try {
+    const word = streamBytes(readCompoundFile(bytes), "WordDocument");
+    return word !== null && word.length >= 0x0c && (u16(word, 0) === 0xa5ec || u16(word, 0) === 0xa5dc) && (u16(word, 0x0a) & 0x0100) !== 0;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * The three streams. Throws "unsupported format: ..." for a file that is
  * another kind of document, and "damaged: ..." for a .doc that cannot be
  * read.
  */
-export function openDocStreams(bytes: Uint8Array): DocStreams {
+export function openDocStreams(bytes: Uint8Array, password?: string): DocStreams {
   if (!isOleFile(bytes)) throw new Error("unsupported format: not an OLE compound file (a Word 97-2003 .doc is one)");
   let cfb: CFB.CFB$Container;
   try {
@@ -52,17 +64,23 @@ export function openDocStreams(bytes: Uint8Array): DocStreams {
   // A Word 6.0/95 file keeps everything, pictures too, in the WordDocument stream and has no Table stream.
   const wIdent = u16(wordDocument, 0);
   const nFib = u16(wordDocument, 2);
-  if (wIdent === 0xa5dc) return { wordDocument, table: wordDocument, data: wordDocument, objectStream: (storage, name) => streamBytes(cfb, `ObjectPool/${storage}/${name}`) };
+  if (wIdent === 0xa5dc) {
+    // fEncrypted: Word 6.0/95 encryption (decryptWord6Stream).
+    const word = u16(wordDocument, 0x0a) & 0x0100 ? decryptWord6Stream(wordDocument, password) : wordDocument;
+    return { wordDocument: word, table: word, data: word, objectStream: (storage, name) => streamBytes(cfb, `ObjectPool/${storage}/${name}`) };
+  }
   if (wIdent === 0xa5ec && nFib < 0x00c1) throw new Error("unsupported format: a Word 6.0/95 document (only Word 97-2003 .doc files are read)");
   if (wIdent !== 0xa5ec) throw new Error("unsupported format: not a Word document (the WordDocument stream does not start with a FIB)");
   const flags = u16(wordDocument, 0x0a);
   const tableName = flags & 0x0200 ? "1Table" : "0Table";
   const table = streamBytes(cfb, tableName);
   if (!table) throw new Error(`damaged: the compound file has no ${tableName} stream`);
-  return { wordDocument, table, data: streamBytes(cfb, "Data"), objectStream: (storage, name) => streamBytes(cfb, `ObjectPool/${storage}/${name}`) };
+  const streams = { wordDocument, table, data: streamBytes(cfb, "Data") };
+  // fEncrypted: a password-protected document ([MS-DOC] 2.5.2).
+  return { ...(flags & 0x0100 ? decryptDocStreams(streams, password) : streams), objectStream: (storage, name) => streamBytes(cfb, `ObjectPool/${storage}/${name}`) };
 }
 
-function readCompoundFile(bytes: Uint8Array): CFB.CFB$Container {
+export function readCompoundFile(bytes: Uint8Array): CFB.CFB$Container {
   bytes = checkCompoundFile(bytes);
   // CFB keeps streams as Buffers with this input. Array input creates JS
   // number arrays, which can use many times the file's size in heap memory.
@@ -125,7 +143,7 @@ function checkCompoundFile(bytes: Uint8Array): Uint8Array {
  * streams of the same names deeper down (ObjectPool/_123/1Table), so the
  * path is exact.
  */
-function streamBytes(cfb: CFB.CFB$Container, name: string): Uint8Array | null {
+export function streamBytes(cfb: CFB.CFB$Container, name: string): Uint8Array | null {
   const entry = CFB.find(cfb, "/" + name);
   if (!entry || entry.type !== 2) return null;
   const content = entry.content;

@@ -14,6 +14,14 @@ import { listLevelAt, listTypeAt, setListLevel, setListType } from "./lists.js";
 import { insertBreakAt } from "./sections.js";
 import { isApplePlatform, matchShortcut, type EditorCommand, type HostCommand } from "./shortcuts.js";
 import { documentOperationBody, operationBody, type RegisteredOperationBody } from "./registry.js";
+import {
+  permittedElements,
+  protectionBlockReason,
+  styleBlockReason,
+  type EditAction,
+  type EditBlockReason,
+} from "./protection.js";
+import type { EditRestriction, ProtectionElement } from "../docx.js";
 import { deleteMath, isLinearSafe, linearizeMath, mathLinearOf, moveMath, parseMathLinear, setMathLinear } from "./math.js";
 import {
   drawingFillColor,
@@ -366,6 +374,37 @@ export type EditorIntent =
   | { kind: "moveMath"; blockId: number; mathIndex: number; at: { blockId: number; runId: number; offset: number }; nodeIds: number[] }
   | { kind: "ensureHeaderFooter"; hfKind: "header" | "footer"; nodeIds: number[] };
 
+/** What each host command edits, for the protection check before the host
+ * runs it; null edits nothing. Track Changes is settled by setSuggesting. */
+const HOST_COMMAND_ACTION: Record<HostCommand, EditAction | null> = {
+  link: "content",
+  comment: "comment",
+  nextComment: null,
+  previousComment: null,
+  trackChanges: null,
+  alignLeft: "formatting",
+  alignCenter: "formatting",
+  alignRight: "formatting",
+  justify: "formatting",
+  bullet: "formatting",
+  number: "formatting",
+  indentIn: "formatting",
+  indentOut: "formatting",
+  lineSpacingSingle: "formatting",
+  lineSpacingOneAndHalf: "formatting",
+  lineSpacingDouble: "formatting",
+  strikethrough: "formatting",
+  superscript: "formatting",
+  subscript: "formatting",
+  clearFormatting: "formatting",
+  copyFormatting: null,
+  pasteFormatting: "formatting",
+  growFont: "formatting",
+  shrinkFont: "formatting",
+  goToPage: null,
+  tableRowBelow: "content",
+};
+
 interface Caret {
   t: XmlElement;
   run: Run;
@@ -575,7 +614,17 @@ export class DocxEditor {
   /** Suggesting mode: edits record as OOXML revisions (w:ins/w:del) instead of
    * mutating text directly. Toggled via setSuggesting; forces markup view so a
    * pending suggestion shows live (underlined/struck) as you type. */
-  private suggesting = false;
+  private suggestingChosen = false;
+  /** Tracked-changes protection keeps recording on whatever the user chose. */
+  private get suggesting(): boolean {
+    return this.suggestingChosen || this.trackingEnforced();
+  }
+  /** Word opens a document read-only when it is marked as final or has a
+   * password to modify. liftReadOnly ends that for this session; the file
+   * keeps its marks. */
+  private readOnlyLifted = false;
+  /** The user took the read-only recommendation (openReadOnly). */
+  private openedReadOnly = false;
   private revisionAuthor = "You";
   /**
    * The view the reader chose, held from the moment suggesting first forces
@@ -661,6 +710,7 @@ export class DocxEditor {
   afterRender(): void {
     this.dismissTableToolbar();
     this.applyHfChrome();
+    this.shadeEditableRanges();
     this.paintSelection();
     this.positionCaret();
     if (this.caret || this.selection) this.focusText();
@@ -670,6 +720,7 @@ export class DocxEditor {
    * the current focus and skips header/footer mode notifications in body mode. */
   afterViewportChange(): void {
     if (this.inHeaderFooter) this.applyHfChrome();
+    this.shadeEditableRanges();
     if (this.selection) this.paintSelection();
     if (this.caret) this.positionCaret();
   }
@@ -1411,6 +1462,9 @@ export class DocxEditor {
     c.addEventListener("dragover", this.onDragOver);
     c.addEventListener("drop", this.onDrop);
     this.applyHfChrome();
+    // A document that opens under tracked-changes protection records from
+    // the first keystroke, and shows what it records.
+    if (this.trackingEnforced()) this.setSuggesting(true);
     if (addedTrailingParagraph) this.host.rerender();
   }
 
@@ -1495,6 +1549,7 @@ export class DocxEditor {
   setSelectedSmartArtTextFormat(patch: Partial<SmartArtTextFormat>): boolean {
     const src = this.selectedImage?.src;
     if (!src || this.getSelectedObjectContext()?.kind !== "smartArt") return false;
+    if (this.refuses("content", [])) return false;
     const current = smartArtTextFormat(this.host.doc, src, this.selectedSmartArtNodeIndex ?? 0);
     if (!current) return false;
     const nodeIndex = this.selectedSmartArtNodeIndex;
@@ -1539,6 +1594,7 @@ export class DocxEditor {
     const selected = this.selectedImage;
     const context = this.getSelectedObjectContext();
     if (!selected || !context) return false;
+    if (this.refuses("content", [])) return false;
     const { src, el } = selected;
     const selectedSmartArtNodeIndex = this.selectedSmartArtNodeIndex;
     const reselect = () => this.reselectImage(src, undefined, selectedSmartArtNodeIndex);
@@ -1798,6 +1854,7 @@ export class DocxEditor {
     const group = this.selectedInkGroup;
     const selected = this.selectedImage;
     if (!group && !selected) return false;
+    if (this.refuses("content", [])) return false;
     // Collab: ink-group arranging mutates several sources from THIS window's
     // overlay geometry — no wire form yet; honest no-op instead of a silent
     // local-only divergence. (Ink is disabled in the collab toolbar anyway.)
@@ -1903,7 +1960,7 @@ export class DocxEditor {
 
   private onCut = (e: ClipboardEvent): void => {
     const text = this.selectionText();
-    if (!text) return;
+    if (!text || this.refuses()) return;
     e.preventDefault();
     e.clipboardData?.setData("text/plain", text);
     const blocks = selectionClipboardBlocks(this.host.doc, this.getSelectionSegments());
@@ -1923,6 +1980,7 @@ export class DocxEditor {
   private onPaste = (e: ClipboardEvent): void => {
     const text = e.clipboardData?.getData("text/plain");
     if (!this.caret && !this.hasSelection()) return;
+    if (this.refuses()) return;
     if (!this.suggesting) {
       const html = e.clipboardData?.getData("text/html") ?? "";
       const sp = this.host.doc.sections[0]?.props;
@@ -2374,6 +2432,14 @@ export class DocxEditor {
     }
     if (this.wordArtTextEditor?.input.contains(target)) return;
     if (this.smartArtTextEditor?.input.contains(target)) return;
+    // While protection restricts where the user edits, the pointer selects
+    // text and fills in check boxes; objects, ink and table grips stay put.
+    if (this.refuses("content", [])) {
+      if (this.startCheckboxInteraction(e, target)) return;
+      this.dismissTableToolbar();
+      this.beginSelectionDrag(e);
+      return;
+    }
     if (this.startInkGroupInteraction(e, target)) return;
     if (this.startInkInteraction(e, target)) return;
     if (this.startCheckboxInteraction(e, target)) return;
@@ -2987,7 +3053,7 @@ export class DocxEditor {
     if (!file) return;
     e.preventDefault();
     const dest = this.caretFromPoint(e.clientX, e.clientY) ?? this.nearestCaret(e.clientX, e.clientY);
-    if (!dest) return;
+    if (!dest || this.refuses("content", [dest.t])) return;
     const dropX = this.surfaceX(e.clientX, e.clientY);
     void (async () => {
       const bytes = new Uint8Array(await file.arrayBuffer());
@@ -3373,6 +3439,7 @@ export class DocxEditor {
     const detail = (event as CustomEvent<Model3DRotation>).detail;
     if (!binding || !src || !detail || ![detail.x, detail.y, detail.z].every(Number.isFinite)) return;
     event.stopPropagation();
+    if (this.refuses("content", [])) return;
     // The model3D toolbar flag only hides INSERTION, so a model already in an
     // opened file is draggable in a room. Address it and emit.
     const inCollab = !!(this.host.onIntent && this.host.doc.stableIds);
@@ -3979,6 +4046,8 @@ export class DocxEditor {
     const src = binding?.item.src;
     const cbEl = checkboxStateElement(src?.run, src?.t);
     if (!cbEl) return false;
+    const cbSource = src?.t ?? src?.run.src;
+    if (this.refuses("content", cbSource ? [cbSource] : [])) return false;
     const ids = this.host.onIntent ? this.host.doc.stableIds : undefined;
     const runId = (src?.run.src && ids?.idOf(src.run.src)) ?? null;
     if (ids && runId === null) return false;
@@ -5050,7 +5119,7 @@ export class DocxEditor {
     const mathEl = (e.target as HTMLElement | null)?.closest?.("[data-dxw-math]") as HTMLElement | null;
     if (mathEl) {
       const binding = this.host.getHandle()?.bindings.find((b) => b.el === mathEl);
-      if (binding?.item.mathSrc) {
+      if (binding?.item.mathSrc && !this.refuses("content", [])) {
         this.openMathEditor(binding.item.mathSrc, e.clientX, e.clientY);
         return;
       }
@@ -5066,7 +5135,9 @@ export class DocxEditor {
     }
     const onGlyph = this.caretFromPoint(e.clientX, e.clientY);
     let caret = onGlyph ?? this.nearestCaret(e.clientX, e.clientY);
-    if (!onGlyph && !this.inHeaderFooter && e.detail === 1 && !e.shiftKey) {
+    // Click-and-type adds paragraphs, which protection does not allow.
+    const clickAndType = !onGlyph && e.detail === 1 && !e.shiftKey && !this.refuses("content", []);
+    if (clickAndType && !this.inHeaderFooter) {
       caret = this.extendCaretAfterPageTable(e.clientX, e.clientY) ?? caret;
     }
     let region = caret ? this.regionOf(caret.t) : "body";
@@ -5165,7 +5236,7 @@ export class DocxEditor {
       this.hfPage = null;
     }
 
-    if (caret && region === "body" && !onGlyph && e.detail === 1 && !e.shiftKey) {
+    if (caret && region === "body" && clickAndType) {
       const columnCaret = this.extendCaretIntoLaterColumn(caret, e.clientX, e.clientY);
       caret = columnCaret
         ? this.extendCaretIntoBodyWhitespace(columnCaret, e.clientX, e.clientY, false) ?? columnCaret
@@ -5561,6 +5632,7 @@ export class DocxEditor {
       // content-type override + sectPr references), so it must ride the wire:
       // canonical function, same arg, carried ids for the part's paragraph and
       // run, then emit.
+      if (this.refuses("content", [])) return null;
       if (inCollab) {
         const nodeIds = this.host.allocIds?.(8) ?? [];
         const before = this.trackedNodeSet();
@@ -6254,6 +6326,7 @@ export class DocxEditor {
     item("Copy", `${mod}C`, !selectedText || !clipboard?.writeText, () => void copy());
     item("Cut", `${mod}X`, !selectedText || !clipboard?.writeText, () => {
       void copy().then(() => {
+        if (this.refuses()) return;
         this.host.history?.checkpoint();
         this.removeSelectedText();
         this.commit();
@@ -6265,19 +6338,19 @@ export class DocxEditor {
       });
     });
     separator();
-    item("Bold", `${mod}B`, !selectedText, () => this.host.onFormatShortcut?.("bold"));
-    item("Italic", `${mod}I`, !selectedText, () => this.host.onFormatShortcut?.("italic"));
-    item("Underline", `${mod}U`, !selectedText, () => this.host.onFormatShortcut?.("underline"));
+    item("Bold", `${mod}B`, !selectedText, () => this.hostFormat("bold"));
+    item("Italic", `${mod}I`, !selectedText, () => this.hostFormat("italic"));
+    item("Underline", `${mod}U`, !selectedText, () => this.hostFormat("underline"));
     separator();
-    item("Link…", `${mod}K`, !selectedText, () => this.host.onTextCommand?.("link"));
-    item("New comment…", isApplePlatform ? "⌘⌥A" : "Ctrl+Alt+M", !selectedText, () => this.host.onTextCommand?.("comment"));
-    item("Bulleted list", `${mod}Shift+L`, false, () => this.host.onTextCommand?.("bullet"));
-    item("Numbered list", `${mod}Shift+7`, false, () => this.host.onTextCommand?.("number"));
+    item("Link…", `${mod}K`, !selectedText, () => this.hostCommand("link"));
+    item("New comment…", isApplePlatform ? "⌘⌥A" : "Ctrl+Alt+M", !selectedText, () => this.hostCommand("comment"));
+    item("Bulleted list", `${mod}Shift+L`, false, () => this.hostCommand("bullet"));
+    item("Numbered list", `${mod}Shift+7`, false, () => this.hostCommand("number"));
     separator();
-    item("Align left", `${mod}L`, false, () => this.host.onTextCommand?.("alignLeft"));
-    item("Center", `${mod}E`, false, () => this.host.onTextCommand?.("alignCenter"));
-    item("Align right", `${mod}R`, false, () => this.host.onTextCommand?.("alignRight"));
-    item("Justify", `${mod}J`, false, () => this.host.onTextCommand?.("justify"));
+    item("Align left", `${mod}L`, false, () => this.hostCommand("alignLeft"));
+    item("Center", `${mod}E`, false, () => this.hostCommand("alignCenter"));
+    item("Align right", `${mod}R`, false, () => this.hostCommand("alignRight"));
+    item("Justify", `${mod}J`, false, () => this.hostCommand("justify"));
     separator();
     item("Select all", `${mod}A`, false, () => this.selectAll());
 
@@ -6333,6 +6406,11 @@ export class DocxEditor {
     if (e.key === "Escape" && this.inHeaderFooter) {
       e.preventDefault();
       this.exitHeaderFooter();
+      return;
+    }
+    // Protection leaves a selected object as it is: no typing into it, no
+    // delete, no nudge. Escape still deselects it below.
+    if ((this.selectedImage || this.selectedInkGroup || this.selectedWordArt) && e.key !== "Escape" && this.refuses("content", [])) {
       return;
     }
     if (this.selectedImage && this.selectedSmartArtNodeIndex !== null && !e.metaKey && !e.ctrlKey && !e.altKey) {
@@ -6455,6 +6533,10 @@ export class DocxEditor {
       // with a wire form, so it goes through the host's table operation — the
       // same call the toolbar's Insert row below makes. advanceCell would
       // otherwise append it privately, and in a room only this replica got it.
+      if (!e.shiftKey && isLastCellOfTable(this.host.doc, this.caret.t) && this.refuses()) {
+        e.preventDefault();
+        return;
+      }
       if (!e.shiftKey && this.host.onTextCommand && isLastCellOfTable(this.host.doc, this.caret.t)) {
         e.preventDefault();
         this.host.onTextCommand("tableRowBelow");
@@ -6480,6 +6562,7 @@ export class DocxEditor {
     if (e.key === "Tab" && !e.metaKey && !e.ctrlKey && !e.altKey && this.caret) {
       if (listTypeAt(this.host.doc, this.caret.t)) {
         e.preventDefault();
+        if (this.refuses("formatting")) return;
         this.host.history?.checkpoint();
         // Word: Shift+Tab on a LEVEL-0 item promotes it OUT of the list into
         // a body paragraph — the same canonical unbullet Backspace-at-start
@@ -6579,6 +6662,7 @@ export class DocxEditor {
       case "bold":
       case "italic":
       case "underline": {
+        if (this.refuses("formatting")) return;
         if (this.hasSelection()) {
           this.host.onFormatShortcut?.(command);
         } else if (this.caret) {
@@ -6605,7 +6689,7 @@ export class DocxEditor {
         this.insertBreakAtCaret("column");
         return;
       case "bodyText":
-        this.host.onStyleShortcut?.(null);
+        if (!this.styleBlockReason(null)) this.host.onStyleShortcut?.(null);
         return;
       case "heading1":
       case "heading2":
@@ -6613,7 +6697,7 @@ export class DocxEditor {
       case "heading4":
       case "heading5":
       case "heading6":
-        this.host.onStyleShortcut?.(`Heading${command.slice(-1)}`);
+        if (!this.styleBlockReason(`Heading${command.slice(-1)}`)) this.host.onStyleShortcut?.(`Heading${command.slice(-1)}`);
         return;
       case "lineStart":
       case "lineEnd":
@@ -6639,16 +6723,27 @@ export class DocxEditor {
       case "comment":
         // Both open a dialog about the selected text; without a selection
         // there is nothing to link or annotate.
-        if (this.hasSelection()) this.host.onTextCommand?.(command);
+        if (this.hasSelection()) this.hostCommand(command);
         return;
       default:
-        this.host.onTextCommand?.(command);
+        this.hostCommand(command);
     }
+  }
+
+  /** Hand a formatting shortcut to the host unless protection refuses it. */
+  private hostFormat(kind: "bold" | "italic" | "underline"): void {
+    if (!this.refuses("formatting")) this.host.onFormatShortcut?.(kind);
+  }
+
+  /** Hand a command to the host unless protection refuses what it edits. */
+  private hostCommand(command: HostCommand): void {
+    const action = HOST_COMMAND_ACTION[command];
+    if (action === null || !this.refuses(action)) this.host.onTextCommand?.(command);
   }
 
   /** Cmd/Ctrl+Enter (page) and Shift+Cmd/Ctrl+Enter (column). */
   private insertBreakAtCaret(breakKind: "page" | "column"): void {
-    if (!this.caret) return;
+    if (!this.caret || this.refuses()) return;
     this.host.history?.checkpoint();
     // Collab: this was a silent LOCAL-ONLY mutation (user repro: Cmd+Enter
     // didn't create the page for anyone else). Apply the CANONICAL form —
@@ -6853,7 +6948,7 @@ export class DocxEditor {
 
   applyHistory(kind: "undo" | "redo"): void {
     const h = this.host.history;
-    if (!h) return;
+    if (!h || this.sessionBlockReason()) return;
     // COLLAB: the local history stack has no wire form — replaying it edits
     // this replica and tells nobody, so Cmd+Z forked the room silently
     // (measured: typing emitted 5 intents, Cmd+Z changed the document and
@@ -6927,8 +7022,10 @@ export class DocxEditor {
    * review — see below. `author` stamps w:author. */
   setSuggesting(on: boolean, author?: string): void {
     if (author) this.revisionAuthor = author;
-    if (on === this.suggesting) return;
-    this.suggesting = on;
+    // Tracked-changes protection: Word greys the button out.
+    if (!on && this.trackingEnforced()) return;
+    if (on === this.suggestingChosen) return;
+    this.suggestingChosen = on;
     this.dismissSuggestionPopover();
     if (on) {
       // Only when no restore is already owed — see viewBeforeSuggesting.
@@ -6960,6 +7057,181 @@ export class DocxEditor {
 
   isSuggesting(): boolean {
     return this.suggesting;
+  }
+
+  // ---------- protection ----------
+
+  private trackingEnforced(): boolean {
+    const protection = this.host.doc.documentProtection();
+    return !!protection?.enforced && protection.edit === "trackedChanges";
+  }
+
+  /** The source elements an edit at the selected object, the selection or
+   * the caret touches. */
+  private editTargets(): XmlElement[] {
+    if (this.selectedImage) return [this.selectedImage.src];
+    if (this.selection) {
+      const texts = this.getSelectionSegments().flatMap((segment) => (segment.t ? [segment.t] : []));
+      // A selection that covers no characters still has its two ends.
+      return texts.length > 0 ? texts : [this.selection.anchor.t, this.selection.focus.t];
+    }
+    return this.caret ? [this.caret.t] : [];
+  }
+
+  /** Why the whole session is read-only, or null. */
+  private sessionBlockReason(): EditBlockReason | null {
+    if (this.readOnlyLifted) return null;
+    if (this.host.doc.markedAsFinal()) return "markedAsFinal";
+    if (this.openedReadOnly || this.host.doc.writeProtection()?.hasPassword) return "writeProtection";
+    return null;
+  }
+
+  private blockReasonAt(action: EditAction, targets: readonly XmlElement[]): EditBlockReason | null {
+    return this.sessionBlockReason() ?? protectionBlockReason(this.host.doc, this.revisionAuthor, action, targets);
+  }
+
+  /** True when protection refuses `action` on `targets` (by default the
+   * caret or selection). Every editing gesture asks this before it takes a
+   * history checkpoint, so a refused gesture changes nothing and emits no
+   * intent. An empty target list asks about an edit with no text position,
+   * such as moving a picture. */
+  private refuses(action: EditAction = "content", targets: readonly XmlElement[] = this.editTargets()): boolean {
+    return this.blockReasonAt(action, targets) !== null;
+  }
+
+  /**
+   * Why protection refuses `action` at the caret or selection, or null when
+   * it is allowed. The reasons, in the order they are checked: the session
+   * is read-only (Mark as Final, a password to modify); the enforced
+   * w:documentProtection restriction; its formatting restriction.
+   *
+   * The host asks this to disable its commands, and must ask it before each
+   * mutation it applies itself (toolbar formatting, comments): those do not
+   * pass through the editor. Permission ranges (w:permStart) match the
+   * author name given to setSuggesting.
+   */
+  editBlockReason(action: EditAction = "content"): EditBlockReason | null {
+    return this.blockReasonAt(action, this.editTargets());
+  }
+
+  canEdit(action: EditAction = "content"): boolean {
+    return this.editBlockReason(action) === null;
+  }
+
+  /** Why the paragraph or character style cannot be applied at the caret or
+   * selection; null style is the default paragraph style. Under formatting
+   * restrictions an unlocked style is allowed where direct formatting is
+   * not. */
+  styleBlockReason(styleId: string | null): EditBlockReason | null {
+    const doc = this.host.doc;
+    const id = styleId ?? doc.styles.defaultParagraphStyle ?? "";
+    return this.sessionBlockReason() ?? styleBlockReason(doc, this.revisionAuthor, id, this.editTargets());
+  }
+
+  /** The text the user may edit in a read-only or comments-only document:
+   * the permission ranges open to everyone or to this author. Word shades
+   * them; the shape is the one selectRanges takes. Empty under any other
+   * restriction. */
+  editableRanges(): { t: XmlElement; start: number; end: number }[] {
+    const protection = this.host.doc.documentProtection();
+    if (!protection?.enforced || (protection.edit !== "readOnly" && protection.edit !== "comments")) return [];
+    return [...permittedElements(this.host.doc, this.revisionAuthor)]
+      .filter((el) => localName(el.name) === "t" && el.text.length > 0)
+      .map((t) => ({ t, start: 0, end: t.text.length }));
+  }
+
+  private editableShades: HTMLElement[] = [];
+  /** The editable texts as of `editableShadeKey`. Shading runs on every
+   * render and scroll, and finding the ranges walks the whole document. */
+  private editableShadeTexts = new Set<XmlElement>();
+  private editableShadeKey = "";
+
+  /** Shade the rendered text of editableRanges, as Word does. */
+  private shadeEditableRanges(): void {
+    for (const el of this.editableShades) el.style.backgroundColor = "";
+    this.editableShades = [];
+    const protection = this.host.doc.documentProtection();
+    const key = `${this.host.doc.modelVersion}|${this.revisionAuthor}|${protection?.enforced ? protection.edit : ""}`;
+    if (key !== this.editableShadeKey) {
+      this.editableShadeKey = key;
+      this.editableShadeTexts = new Set(this.editableRanges().map((range) => range.t));
+    }
+    const editable = this.editableShadeTexts;
+    if (editable.size === 0) return;
+    for (const binding of this.host.getHandle()?.bindings ?? []) {
+      const t = binding.item.src?.t;
+      // A highlighted run keeps its own colour.
+      if (!t || !editable.has(t) || binding.el.style.backgroundColor) continue;
+      binding.el.style.backgroundColor = "var(--dxw-editable-range, #fff2ab)";
+      this.editableShades.push(binding.el);
+    }
+  }
+
+  /** Word's "Edit Anyway", or the password to modify: end the read-only
+   * session. The file is not changed. False when the document has a password
+   * to modify and `password` is not it. */
+  liftReadOnly(password?: string): boolean {
+    if (!this.host.doc.checkWriteProtectionPassword(password ?? "")) return false;
+    this.readOnlyLifted = true;
+    this.openedReadOnly = false;
+    this.notifySelection();
+    return true;
+  }
+
+  /** Open read-only for this session: the user's yes to the read-only
+   * recommendation (writeProtection().recommended). */
+  openReadOnly(): void {
+    this.readOnlyLifted = false;
+    this.openedReadOnly = true;
+    this.notifySelection();
+  }
+
+  /** Run a change to one protection element; when it changed anything, send
+   * it to collaborators and drop the undo history, as Word does: an undo
+   * that restored the old settings.xml would lift the protection. */
+  private changeProtection(element: ProtectionElement, change: () => void): void {
+    const doc = this.host.doc;
+    const before = JSON.stringify(doc.protectionAttrs(element));
+    change();
+    const attrs = doc.protectionAttrs(element);
+    if (JSON.stringify(attrs) === before) return;
+    this.host.history?.clear();
+    this.host.onIntent?.(documentOperationBody("setProtection", { element, attrs }));
+    if (this.trackingEnforced()) this.setSuggesting(true);
+    this.shadeEditableRanges();
+    this.notifySelection();
+  }
+
+  /** Start enforcing protection (DocxDocument.protectDocument), for every
+   * collaborator. */
+  protectDocument(opts: { edit: EditRestriction; formattingRestricted?: boolean; password?: string }): void {
+    this.changeProtection("documentProtection", () => this.host.doc.protectDocument(opts));
+  }
+
+  /** Stop enforcing protection. False when the password is wrong. */
+  unprotectDocument(password?: string): boolean {
+    let stopped = false;
+    this.changeProtection("documentProtection", () => {
+      stopped = this.host.doc.unprotectDocument(password);
+    });
+    return stopped;
+  }
+
+  /** Set or remove the read-only recommendation and the password to modify.
+   * The user who sets a password keeps editing; Word asks for it at the next
+   * open. */
+  setWriteProtection(opts: { password?: string; recommended: boolean } | null): void {
+    this.changeProtection("writeProtection", () => this.host.doc.setWriteProtection(opts));
+    if (!this.host.doc.markedAsFinal()) this.readOnlyLifted = true;
+  }
+
+  /** Mark as Final, or take the mark off. Marking makes this session
+   * read-only at once, as in Word. */
+  setMarkedAsFinal(final: boolean): void {
+    if (!this.host.doc.setMarkedAsFinal(final)) return;
+    if (final) this.readOnlyLifted = false;
+    this.host.onIntent?.(documentOperationBody("setMarkedAsFinal", { final }));
+    this.notifySelection();
   }
 
   /**
@@ -7038,6 +7310,7 @@ export class DocxEditor {
    * a known gap. DELIBERATE divergence: do not "align" it by dropping the
    * guard. */
   acceptRevisionRef(ref?: RevisionRef): boolean {
+    if (this.refuses("review")) return false;
     const target = ref ?? this.revisionAtCaret();
     if (!target) return false;
     const index = this.host.onIntent
@@ -7058,6 +7331,7 @@ export class DocxEditor {
    * at the caret. The `index < 0` refusal is deliberate — see
    * acceptRevisionRef. */
   rejectRevisionRef(ref?: RevisionRef): boolean {
+    if (this.refuses("review")) return false;
     const target = ref ?? this.revisionAtCaret();
     if (!target) return false;
     const index = this.host.onIntent
@@ -7081,6 +7355,7 @@ export class DocxEditor {
 
   /** Accept every tracked change (one undo step). Returns how many applied. */
   acceptAllRevisions(author?: string): number {
+    if (this.refuses("review")) return 0;
     this.host.history?.checkpoint();
     const n = acceptAllRevisions(this.host.doc, author);
     if (n === 0) return 0;
@@ -7096,6 +7371,7 @@ export class DocxEditor {
 
   /** Reject every tracked change (one undo step). Returns how many applied. */
   rejectAllRevisions(author?: string): number {
+    if (this.refuses("review")) return 0;
     this.host.history?.checkpoint();
     const n = rejectAllRevisions(this.host.doc, author);
     if (n === 0) return 0;
@@ -7110,6 +7386,7 @@ export class DocxEditor {
   /** Insert text through the normal typing path (selection, undo, suggesting, and relayout). */
   insertText(text: string): boolean {
     if (!text || (!this.caret && !this.hasSelection())) return false;
+    if (this.refuses()) return false;
     const now = Date.now();
     const joinsClickPlacement = this.pendingClickTypeCheckpoint || now <= this.clickTypeCheckpointUntil;
     if (!joinsClickPlacement) this.host.history?.checkpoint("typing");
@@ -7323,6 +7600,7 @@ export class DocxEditor {
   }
 
   private deleteContents(direction?: -1 | 1): void {
+    if (this.refuses()) return;
     if (direction === undefined) {
       const selectedAll = this.selectedAll;
       this.host.history?.checkpoint();
@@ -7332,6 +7610,7 @@ export class DocxEditor {
     }
     const caret = this.caret;
     if (!caret) return;
+    if (this.refusesMerge(caret, direction)) return;
     this.host.history?.checkpoint("deleting");
     // Separator-aware Backspace/Delete (both modes): a soft line break or a
     // tab character adjacent to the caret deletes ITSELF — the
@@ -7395,6 +7674,17 @@ export class DocxEditor {
       if (del) this.emitDelete(del.blockId, del.runId, del.offset, del.offset + (to - caret.offset));
     }
     this.commit(this.caret !== null && this.caret.t.text.length > 0);
+  }
+
+  /** Backspace at a paragraph start and Delete at a paragraph end join two
+   * paragraphs, so protection must allow the edit in the neighbour too. */
+  private refusesMerge(caret: Caret, direction: -1 | 1): boolean {
+    if (direction === -1 ? caret.offset > 0 : caret.offset < caret.t.text.length) return false;
+    const pEl = paragraphOf(this.host.doc, caret.t);
+    if (!pEl || (direction === -1 ? firstTextOf(pEl) : lastTextOf(pEl)) !== caret.t) return false;
+    const neighbour = siblingParagraph(this.host.doc, pEl, direction);
+    if (!neighbour) return false;
+    return this.refuses("content", [(direction === -1 ? lastTextOf(neighbour) : firstTextOf(neighbour)) ?? neighbour]);
   }
 
   private emitDelete(blockId: number, runId: number, start: number, end: number): void {
@@ -8014,6 +8304,7 @@ export class DocxEditor {
    * caret's run (in-run w:t split — a one-unit wire insert); suggesting mode
    * records the separator as a w:ins the same shape a typed suggestion has. */
   private insertSeparatorAtCaret(separator: "br" | "tab"): void {
+    if (this.refuses()) return;
     this.host.history?.checkpoint();
     // Like Enter and typing: an active selection is deleted first, and the
     // separator is encoded against the post-delete state.
@@ -8145,6 +8436,7 @@ export class DocxEditor {
 
   /** Enter: split the paragraph at the caret into two w:p elements. */
   private splitParagraph(): void {
+    if (this.refuses()) return;
     this.host.history?.checkpoint();
     // Word: Enter over an active selection deletes the selection FIRST, then
     // splits at the collapse point — the same composition typing over a

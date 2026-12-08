@@ -543,6 +543,10 @@ const NESTED_SCHEMAS: Record<string, JsonSchema> = {
   "setHyphenation.auto": boolean,
   "setHyphenation.noCaps": boolean,
   "setHyphenation.zonePt": { anyOf: [number(0.1, 1584), { type: "null" }] },
+  // The element's XML attributes by local name; the registry's validate holds
+  // the allowed names and the value cap. Null removes the element.
+  "setProtection.attrs": { anyOf: [{ type: "object" }, { type: "null" }] },
+  "setMarkedAsFinal.final": boolean,
   // Fractions of the source bitmap trimmed off each edge; the registry's own
   // validate additionally refuses a crop that leaves no visible strip.
   "setCrop.crop": closedObject(
@@ -552,6 +556,7 @@ const NESTED_SCHEMAS: Record<string, JsonSchema> = {
 };
 
 const ENUMS: Record<string, readonly unknown[]> = {
+  "setProtection.element": ["documentProtection", "writeProtection"],
   "formatParagraph.align": ["left", "center", "right", "justify"],
   "setListType.listKind": ["bullet", "number", null],
   "tableOp.op": ["deleteRow", "deleteCol", "deleteTable", "rowAbove", "rowBelow", "colLeft", "colRight", "mergeRight", "mergeDown", "splitCell"],

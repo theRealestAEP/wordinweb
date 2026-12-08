@@ -371,6 +371,12 @@ test("all canonical intent kinds converge byte-identically across 3 browser clie
     // --- delete (last: removes content) ---
     await step(pages, "deleteText", { kind: "deleteText", blockId: 1, runId: 2, start: 0, end: 1 }); cover("deleteText");
 
+    // --- protection and Mark as Final (after the edits: each one stops later edits until it comes off) ---
+    await regStep(pages, "setProtection", undefined, { element: "documentProtection", attrs: { edit: "readOnly", enforcement: "1" } }); cover("setProtection");
+    await step(pages, "setProtection-off", { kind: "setProtection", element: "documentProtection", attrs: null });
+    await regStep(pages, "setMarkedAsFinal", undefined, { final: true }); cover("setMarkedAsFinal");
+    await step(pages, "setMarkedAsFinal-off", { kind: "setMarkedAsFinal", final: false });
+
     // COVERAGE: every kind in the union must have been exercised.
     const missing = ALL_KINDS.filter((k) => !covered.has(k));
     expect(missing, `intent kinds not exercised: ${missing.join(", ")}`).toEqual([]);

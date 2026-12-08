@@ -1,4 +1,5 @@
 import { XmlParseError } from "../xml.js";
+import { PasswordError } from "../password.js";
 import { shapedScriptOf } from "./scripts.js";
 import { shaperLoaded } from "./shaper.js";
 
@@ -11,8 +12,12 @@ export type PdfRenderErrorCode =
   | "unsupported_script"
   /** The input is not a .docx: not a zip, or a zip with no Word document. */
   | "not_docx"
+  /** The input is password-encrypted, and no password was given
+   * (RenderPdfOptions.password) or a wrong one. */
+  | "password"
   /** The input is another format this renderer does not read, which the
-   * message names: a password-protected document, an RTF or PDF file, an
+   * message names: a password-protected document it cannot decrypt (an
+   * encryption algorithm it does not know), an RTF or PDF file, an
    * OpenDocument file. Nothing of it was read past its first bytes (a Word
    * 6.0-2003 .doc is read: doc/convert.ts). */
   | "unsupported_format"
@@ -53,6 +58,7 @@ export function asPdfRenderError(error: unknown): PdfRenderError {
   if (error instanceof PdfRenderError) return error;
   const message = error instanceof Error ? error.message : String(error);
   if (error instanceof XmlParseError) return new PdfRenderError("damaged", message, { cause: error });
+  if (error instanceof PasswordError) return new PdfRenderError("password", message, { cause: error });
   // stream/body.ts says this for a file of another format it knows ...
   if (/^unsupported format: /.test(message)) return new PdfRenderError("unsupported_format", message.slice("unsupported format: ".length), { cause: error });
   // ... and parse/document.ts says this for content it does not read ...

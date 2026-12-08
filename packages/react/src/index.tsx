@@ -8,10 +8,13 @@ import {
   drawPresenceSelections,
 } from "./presence-cursors.js";
 import type { PresencePosition } from "@wordinweb/collab/client";
+import { PasswordPrompt } from "./password-prompt.js";
+import { ProtectionBar, blockedMessage, guardEdits, refusal } from "./protection.js";
 import {
   type SelectionSegment,
   collectRevisions,
   DocxDocument,
+  PasswordError,
   DocxEditor,
   EditHistory,
   LineNumberingPatch,
@@ -243,6 +246,10 @@ import type {
   TableLookToggles,
   TablePropertiesPt,
   RevisionMeta,
+  DocumentProtection,
+  EditAction,
+  EditBlockReason,
+  EditRestriction,
 } from "@wordinweb/core";
 
 async function objectPoster(title: string, subtitle: string, glyph: string): Promise<Blob> {
@@ -745,6 +752,36 @@ export interface DocxViewApi {
   exportPrintHtml(): string | null;
   /** Serialize the (edited) document back to .docx bytes. */
   save(): Uint8Array;
+  /**
+   * The .docx for a file the user keeps: save(), encrypted as Word encrypts
+   * it when the document has a password. save() stays plain, for autosave
+   * and collaboration inside the app.
+   */
+  saveFile(): Uint8Array;
+  /** The password the document opened with, or that setPassword gave it. */
+  password(): string | undefined;
+  /** Word's Encrypt with Password: saveFile() encrypts with `password`; an empty or undefined one removes it. */
+  setPassword(password: string | undefined): void;
+  /** Why protection refuses `action` at the caret or selection, or null when
+   * it is allowed (DocxEditor.editBlockReason). Null in a view that cannot edit. */
+  editBlockReason(action?: EditAction): EditBlockReason | null;
+  /** Word's Restrict Editing state; null when the document has none. */
+  documentProtection(): DocumentProtection | null;
+  /** Start enforcing a Restrict Editing restriction, for every collaborator. */
+  protectDocument(opts: { edit: EditRestriction; formattingRestricted?: boolean; password?: string }): void;
+  /** Stop Protection. False when the password is wrong. */
+  unprotectDocument(password?: string): boolean;
+  /** The read-only recommendation and the password to modify; null when the document has neither. */
+  writeProtection(): { hasPassword: boolean; recommended: boolean } | null;
+  /** Set or remove the read-only recommendation and the password to modify. */
+  setWriteProtection(opts: { password?: string; recommended: boolean } | null): void;
+  /** Word's Mark as Final. */
+  markedAsFinal(): boolean;
+  setMarkedAsFinal(final: boolean): void;
+  /** Edit Anyway, or the password to modify: end the read-only session. False when the password is wrong. */
+  liftReadOnly(password?: string): boolean;
+  /** Open read-only, as the read-only recommendation asks. */
+  openReadOnly(): void;
   /** Page count after the latest layout. */
   pageCount(): number;
   /**
@@ -899,6 +936,8 @@ export interface DocxViewProps {
   /** Fires when the document is ready; the api is only usable while mounted. */
   onReady?: (api: DocxViewApi) => void;
   onError?: (error: Error) => void;
+  /** The source is password-encrypted: the view shows its password prompt instead of pages. */
+  onPasswordRequired?: (reason: "required" | "incorrect") => void;
   /**
    * Optional collaborative session (from `wordinweb/collab`'s `useCollab`).
    * When provided, the editor forwards each local edit as an intent via
@@ -1181,6 +1220,7 @@ export function DocxView({
   onPageCountChange,
   onReady,
   onError,
+  onPasswordRequired,
   commentAuthor = "You",
   commentMentions = [],
   showComments = true,
@@ -1200,7 +1240,23 @@ export function DocxView({
   /** The keyboard format painter's clipboard (⌥⌘C copies, ⌥⌘V pastes). */
   const painterRef = useRef<SelectionFormat | null>(null);
   const [error, setError] = useState<Error | null>(null);
+  // A password-encrypted source: the password typed for it, and the prompt
+  // shown while none (or a wrong one) was. Both name their source, so a new
+  // file never opens with the last one's password.
+  const [unlock, setUnlock] = useState<{ source: DocxViewProps["source"]; password: string } | null>(null);
+  const [passwordPrompt, setPasswordPrompt] = useState<{ source: DocxViewProps["source"]; reason: PasswordError["reason"] } | null>(null);
+  const password = unlock?.source === source ? unlock.password : undefined;
   const [layoutBusy, setLayoutBusy] = useState(false);
+  // The editing view's API for the protection bar, and the message of the
+  // last edit protection refused.
+  const [protectionApi, setProtectionApi] = useState<DocxViewApi | null>(null);
+  const [blocked, setBlocked] = useState<string | null>(null);
+  const blockedTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const showBlocked = useCallback((reason: EditBlockReason) => {
+    setBlocked(blockedMessage(reason));
+    clearTimeout(blockedTimer.current);
+    blockedTimer.current = setTimeout(() => setBlocked(null), 4000);
+  }, []);
   // Fit-to-width scale (page-width / container-width) recomputed on resize, and
   // the compact-chrome flag. The effective zoom driven into the renderer caps
   // the fit at the user's zoom so a roomy desktop viewport stays at 100%.
@@ -1706,7 +1762,8 @@ export function DocxView({
         }
       }
       if (cancelled) return;
-      const doc = liveDoc ?? (cached ? cached.doc : DocxDocument.load(bytes!));
+      const doc = liveDoc ?? (cached ? cached.doc : DocxDocument.load(bytes!, { password }));
+      setPasswordPrompt(null);
       if (!cached) docCacheRef.current = { source, doc, history: new EditHistory(doc) };
       // Expose an in-place repaint for the live-collab renderSignal effect.
       //
@@ -1941,22 +1998,31 @@ export function DocxView({
         };
         editor = new DocxEditor(editorConfig);
         editor.attach();
+        const refuseComment = () => {
+          const reason = editor ? refusal(editor, "comment") : null;
+          if (reason) showBlocked(reason);
+          return reason !== null;
+        };
         onDeleteComment = (id) => {
+          if (refuseComment()) return;
           if (collabDocOp(() => ({ kind: "deleteComment", commentId: id }))) return;
           history.checkpoint();
           if (deleteComment(doc, id)) pages = rerender(doc);
         };
         onResolveComment = (id, resolved) => {
+          if (refuseComment()) return;
           if (collabDocOp(() => ({ kind: "resolveComment", commentId: id, resolved, paraId: hex8() }))) return;
           history.checkpoint();
           if (setCommentResolved(doc, id, resolved)) pages = rerender(doc);
         };
         onEditComment = (id, text) => {
+          if (refuseComment()) return;
           if (collabDocOp(() => ({ kind: "editComment", commentId: id, text }))) return;
           history.checkpoint();
           if (editCommentText(doc, id, text)) pages = rerender(doc);
         };
         onReplyComment = (id, text) => {
+          if (refuseComment()) return;
           if (collabDocOp(() => ({
             kind: "replyComment", parentId: id, text, author: commentAuthor,
             initials: commentAuthor.split(/\s+/).map((part) => part[0] ?? "").join("").slice(0, 2).toUpperCase() || undefined,
@@ -3882,6 +3948,21 @@ export function DocxView({
             return html;
           },
           save: () => doc.save(),
+          saveFile: () => doc.saveFile(),
+          password: () => doc.password,
+          setPassword: (value) => {
+            doc.password = value || undefined;
+          },
+          editBlockReason: (action) => editor?.editBlockReason(action) ?? null,
+          documentProtection: () => doc.documentProtection(),
+          protectDocument: (opts) => editor?.protectDocument(opts),
+          unprotectDocument: (pw) => editor?.unprotectDocument(pw) ?? false,
+          writeProtection: () => doc.writeProtection(),
+          setWriteProtection: (opts) => editor?.setWriteProtection(opts),
+          markedAsFinal: () => doc.markedAsFinal(),
+          setMarkedAsFinal: (final) => editor?.setMarkedAsFinal(final),
+          liftReadOnly: (pw) => editor?.liftReadOnly(pw) ?? false,
+          openReadOnly: () => editor?.openReadOnly(),
           setSuggesting: (on, author) => editor?.setSuggesting(on, author ?? commentAuthor),
           isSuggesting: () => editor?.isSuggesting() ?? false,
           // The editor re-renders through host.rerender (which updates pages).
@@ -3936,7 +4017,9 @@ export function DocxView({
             return "revealed";
           },
         };
+        if (editor) guardEdits(api, editor, showBlocked);
         apiRef.current = api;
+        setProtectionApi(editor ? api : null);
         onReady?.(api);
       }
       // Live zoom updates: re-paint pages at the new scale in place. Reads doc
@@ -3952,6 +4035,11 @@ export function DocxView({
       if (effZoomRef.current !== curZoom) applyZoomRef.current(effZoomRef.current);
     })().catch((e: unknown) => {
       if (cancelled) return;
+      if (e instanceof PasswordError) {
+        setPasswordPrompt({ source, reason: e.reason });
+        onPasswordRequired?.(e.reason);
+        return;
+      }
       const err = e instanceof Error ? e : new Error(String(e));
       setError(err);
       onError?.(err);
@@ -3979,7 +4067,7 @@ export function DocxView({
       handle?.destroy();
       handle = null;
     };
-  }, [source, editable, commentAuthor, showComments, revisions]);
+  }, [source, password, editable, commentAuthor, showComments, revisions]);
 
   // Live-collab in-place repaint. When the replica applies a broadcast it
   // mutates the SAME doc object we already rendered (collab.doc) and bumps
@@ -4136,6 +4224,7 @@ export function DocxView({
           </div>
         </div>
       )}
+      {editable && protectionApi && <ProtectionBar api={protectionApi} blocked={blocked} />}
       <div
         ref={containerRef}
         className={className}
@@ -4156,6 +4245,12 @@ export function DocxView({
           <div style={{ padding: 16, color: "#b00020", fontFamily: "system-ui" }}>
             Failed to render document: {error.message}
           </div>
+        )}
+        {passwordPrompt?.source === source && (
+          <PasswordPrompt
+            incorrect={passwordPrompt.reason === "incorrect"}
+            onSubmit={(value) => setUnlock({ source, password: value })}
+          />
         )}
       </div>
       {layoutBusy && (

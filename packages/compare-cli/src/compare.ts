@@ -41,6 +41,7 @@ import {
 } from "../../core/src/edit/compare/index.js";
 import { MARKERS, RevisionKind, RevisionRef, collectRevisionsIn } from "../../core/src/edit/suggest.js";
 import { CompareError, isDiskFull } from "./errors.js";
+import { PasswordError } from "../../core/src/password.js";
 import { docToDocx } from "../../core/src/doc/hooks.js";
 import { isOleFile } from "../../core/src/doc/streams.js";
 import { FORMAT_HEAD_BYTES, otherFormat } from "../../core/src/formats.js";
@@ -285,6 +286,8 @@ function docxPathOf(path: string, side: Side, dir: string): string {
   try {
     docx = old ? oldWordToDocx(readFileSync(path)) : docToDocx(readFileSync(path));
   } catch (error) {
+    // Comparing takes no password: an encrypted .doc is refused like an encrypted .docx.
+    if (error instanceof PasswordError) throw new CompareError("unsupported_format", `${path}: a password-protected document`, side, { cause: error });
     const message = error instanceof Error ? error.message : String(error);
     const unsupported = /^unsupported format: (.*)/.exec(message);
     if (unsupported) throw new CompareError("unsupported_format", `${path}: ${unsupported[1]}`, side, { cause: error });
