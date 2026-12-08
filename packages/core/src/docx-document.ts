@@ -2797,7 +2797,16 @@ export class DocxDocument {
     this.dropOrphanChartParts(files);
     if (this.relsRoot) this.writeModeledXml(files, this.relsPath, this.relsRoot);
     if (this.contentTypesRoot) this.writeModeledXml(files, "[Content_Types].xml", this.contentTypesRoot);
-    return files;
+    // Name order, [Content_Types].xml first. The order parts went into the
+    // raw map depends on each copy's history (the client that made an edit can
+    // hold header and settings parts there that the other clients add only
+    // here), and collab copies of one document must save the same bytes.
+    const ordered: Record<string, Uint8Array> = {};
+    const names = Object.keys(files).sort((a, b) =>
+      a === "[Content_Types].xml" ? -1 : b === "[Content_Types].xml" ? 1 : a < b ? -1 : a > b ? 1 : 0,
+    );
+    for (const name of names) ordered[name] = files[name];
+    return ordered;
   }
 
   /**
