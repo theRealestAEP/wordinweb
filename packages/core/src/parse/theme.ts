@@ -1,5 +1,6 @@
 import { XmlElement, attr, child, children, localName } from "../xml.js";
 import { Theme } from "../model.js";
+import { readLanguage } from "../language.js";
 
 /**
  * Parse theme1.xml: major/minor latin fonts and the color scheme.
@@ -34,7 +35,7 @@ export function parseTheme(root: XmlElement | undefined, bidiLanguage?: string):
   if (majorEa) theme.majorEastAsiaFont = majorEa;
   if (minorEa) theme.minorEastAsiaFont = minorEa;
 
-  const bidiScript = bidiLanguage ? new Intl.Locale(bidiLanguage).maximize().script : undefined;
+  const bidiScript = readLanguage(bidiLanguage)?.maximize().script;
   const bidiFont = (fonts: XmlElement | undefined): string | undefined => {
     const direct = attr(child(fonts, "cs"), "typeface");
     if (direct) return direct;
