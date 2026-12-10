@@ -85,6 +85,10 @@ describe("FontSet.shape with HarfBuzz", () => {
     expect(String.fromCodePoint(...bracket[0].codePoints)).toBe(")");
   });
 
+  it.skipIf(!hasArabic)("shapes a run whose language is no language tag", () => {
+    expect(drawable(ARABIC, { ...arial, lang: "ar-SÄ" })).toBe(true);
+  });
+
   it.skipIf(!hasHebrew)("shapes Hebrew only for its points", () => {
     expect(fonts.shape("שלום", times, true).every((run) => !run.shaped)).toBe(true);
     const pointed = fonts.shape("אַ", times, true);

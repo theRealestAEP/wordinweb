@@ -1,4 +1,5 @@
 import type * as HarfBuzz from "harfbuzzjs";
+import { readLanguage } from "../language.js";
 import { ShapedScript } from "./scripts.js";
 import { Face } from "./sfnt.js";
 
@@ -68,7 +69,7 @@ export function shapeText(face: Face, text: string, script: ShapedScript, lang: 
   buffer.addText(text);
   buffer.setDirection(script.rtl ? hb.Direction.RTL : hb.Direction.LTR);
   buffer.setScript(script.tag);
-  buffer.setLanguage(lang ?? script.lang);
+  buffer.setLanguage(readLanguage(lang)?.toString() ?? script.lang);
   buffer.setFlags(hb.BufferFlag.REMOVE_DEFAULT_IGNORABLES | hb.BufferFlag.PRODUCE_SAFE_TO_INSERT_TATWEEL);
   hb.shape(font, buffer, kerning ? [] : [new hb.Feature("kern", 0)]);
   const infos = buffer.getGlyphInfos();

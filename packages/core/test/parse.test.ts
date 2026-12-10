@@ -464,6 +464,27 @@ describe("document parsing", () => {
     expect(saved).not.toContain('w:cs="Times New Roman"');
   });
 
+  it("picks the bidi theme font for a language written with underscores or as a language id, and none for x-none", () => {
+    const complexFont = (language: string) => {
+      const doc = DocxDocument.load(
+        makeDocx({
+          "word/document.xml": wrapDocument(`<w:p><w:r><w:rPr><w:rFonts w:cstheme="majorBidi"/><w:rtl/></w:rPr><w:t>text</w:t></w:r></w:p>`),
+          "word/settings.xml": `<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:themeFontLang w:bidi="${language}"/></w:settings>`,
+          "word/theme/theme1.xml": `<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:themeElements><a:fontScheme name="Test">
+  <a:majorFont><a:latin typeface="Cambria"/><a:cs typeface=""/><a:font script="Arab" typeface="Times New Roman"/><a:font script="Hebr" typeface="David"/></a:majorFont>
+</a:fontScheme></a:themeElements></a:theme>`,
+        }),
+      );
+      const paragraph = doc.sections[0].blocks[0];
+      if (paragraph.type !== "paragraph" || paragraph.children[0].type !== "run") throw new Error("expected a run");
+      return doc.effectiveRunProps(paragraph, paragraph.children[0].props).fontComplex;
+    };
+    expect(complexFont("ar_SA")).toBe("Times New Roman");
+    expect(complexFont("040D")).toBe("David");
+    // Word's "no language": the run takes the Latin theme font, as with no w:bidi.
+    expect(complexFont("x-none")).toBe("Cambria");
+  });
+
   it("suppresses generated TOC hyperlink styling and sizes cached tabs from the paragraph mark", () => {
     const doc = DocxDocument.load(
       makeDocx({
