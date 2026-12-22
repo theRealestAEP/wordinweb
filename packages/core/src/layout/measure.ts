@@ -321,7 +321,8 @@ function evictLru(cache: Map<string, unknown>, max: number): void {
   }
 }
 
-const WIDTH_CACHE_MAX = 20000;
+/** Widths kept per generation (see CanvasMeasurer.rememberWidth). */
+const WIDTH_GENERATION_MAX = 50000;
 /** Ink extents are only asked for by math radicals, so this stays small. */
 const INK_CACHE_MAX = 4000;
 
@@ -334,6 +335,8 @@ const INK_CACHE_MAX = 4000;
 export class CanvasMeasurer implements TextMeasurer {
   private ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
   private widthCache = new Map<string, number>();
+  /** The previous, full generation of widthCache. */
+  private olderWidthCache = new Map<string, number>();
   private metricsCache = new Map<string, FontMetrics>();
   private paintBoxCache = new Map<string, { ascent: number; descent: number } | null>();
   private inkBoxCache = new Map<string, { ascent: number; descent: number } | null>();
@@ -365,6 +368,19 @@ export class CanvasMeasurer implements TextMeasurer {
     }
   }
 
+  /** Store a width. A full cache becomes the older generation, and the one
+   * before it is dropped. A width read from the older generation is stored
+   * again, so recently used widths survive. Long documents overflow this cache
+   * constantly, and evicting one entry at a time took a quarter of their
+   * layout: a Map skips every deleted entry to find its oldest key. */
+  private rememberWidth(key: string, w: number): void {
+    if (this.widthCache.size >= WIDTH_GENERATION_MAX) {
+      this.olderWidthCache = this.widthCache;
+      this.widthCache = new Map();
+    }
+    this.widthCache.set(key, w);
+  }
+
   width(text: string, font: FontSpec, letterSpacing = 0): number {
     // A soft hyphen (U+00AD, <w:softHyphen/>) measures ZERO by explicit rule.
     // Canvas measureText for U+00AD is host-dependent (some faces carry a
@@ -375,6 +391,10 @@ export class CanvasMeasurer implements TextMeasurer {
     if (text.length === 0) return 0;
     const key = fontKey(font) + "\0" + text;
     let w = this.widthCache.get(key);
+    if (w === undefined) {
+      w = this.olderWidthCache.get(key);
+      if (w !== undefined) this.rememberWidth(key, w);
+    }
     // Measurement accounting for the typing-latency instrument (armed by a
     // host that set __dxwPerf). `chars` is the load-bearing one: line breaking
     // measures CUMULATIVE PREFIXES of a run (see pushLatin), so a paragraph of
@@ -389,11 +409,7 @@ export class CanvasMeasurer implements TextMeasurer {
       s[w !== undefined ? "hit" : "miss"]++;
       s.chars += text.length;
     }
-    if (w !== undefined) {
-      // Re-insert so Map iteration order tracks recency (see evictLru).
-      this.widthCache.delete(key);
-      this.widthCache.set(key, w);
-    } else {
+    if (w === undefined) {
       // Word font sizes are stored in half-points, which become multiples of
       // 2/3px at 96dpi. Canvas loses a small amount of precision at those
       // fractional sizes; measuring at 3x makes every half-point size an
@@ -405,8 +421,7 @@ export class CanvasMeasurer implements TextMeasurer {
       const measureScale = widthScale === 1 ? 3 : 1;
       this.setFont({ ...font, size: font.size * measureScale });
       w = (this.ctx.measureText(text).width / measureScale) * widthScale;
-      evictLru(this.widthCache, WIDTH_CACHE_MAX);
-      this.widthCache.set(key, w);
+      this.rememberWidth(key, w);
     }
     return w + letterSpacing * text.length;
   }

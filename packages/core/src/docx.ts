@@ -1,6 +1,7 @@
 import { Package, FIXED_ZIP_MTIME, relativePartPath, resolvePartPath } from "./zip.js";
 import { XmlElement, parseXml, serializeXml, child, children, intAttr, onOff, attr, localName, cyrb53 } from "./xml.js";
-import { strFromU8, strToU8, zip, zipSync } from "fflate";
+import { strFromU8, strToU8, zip, zipSync, type Zippable } from "fflate";
+import { normalizeMeasures } from "./parse/measures.js";
 import { pxToTwips, twipsToPx } from "./units.js";
 import {
   Block,
@@ -42,7 +43,6 @@ import {
   buildSmartArtStyleXml,
 } from "./edit/smartart.js";
 
-const REL_TYPE_DOCUMENT = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument";
 
 /**
  * A fresh footnotes.xml / endnotes.xml root carrying the two stock notes Word
@@ -143,6 +143,16 @@ const BUILTIN_PARA_STYLES: Record<string, string> = (() => {
     </w:style>`,
   };
 })();
+
+/** Store image formats that are already compressed: deflating them again took
+ * most of a save and made the file no smaller. */
+function zipEntries(files: Record<string, Uint8Array>): Zippable {
+  const entries: Zippable = {};
+  for (const [name, bytes] of Object.entries(files)) {
+    entries[name] = /\.(png|jpe?g|gif|webp)$/i.test(name) ? [bytes, { level: 0 }] : bytes;
+  }
+  return entries;
+}
 
 /** The two note parts a document can carry — see notePartsHolding. */
 export type NotePart = "footnotes" | "endnotes";
@@ -2447,7 +2457,7 @@ export class DocxDocument {
       this.saveJournal = null;
     }
     return new Promise((resolve, reject) => {
-      zip(files, { mtime: FIXED_ZIP_MTIME }, (error, bytes) => {
+      zip(zipEntries(files), { mtime: FIXED_ZIP_MTIME }, (error, bytes) => {
         if (error) reject(error);
         else resolve(bytes);
       });
@@ -2455,7 +2465,7 @@ export class DocxDocument {
   }
 
   private buildPackage(): Uint8Array {
-    return zipSync(this.buildPackageFiles(), { mtime: FIXED_ZIP_MTIME });
+    return zipSync(zipEntries(this.buildPackageFiles()), { mtime: FIXED_ZIP_MTIME });
   }
 
   private buildPackageFiles(): Record<string, Uint8Array> {
@@ -3462,15 +3472,20 @@ export class DocxDocument {
   private findDocumentPart(): string {
     const rootRels = parseRelationships(this.readXmlOptional("_rels/.rels"), "");
     for (const rel of rootRels.values()) {
-      if (rel.type === REL_TYPE_DOCUMENT) return rel.target;
+      if (rel.type.endsWith("/officeDocument")) return rel.target;
     }
     if (this.pkg.has("word/document.xml")) return "word/document.xml";
+    if (this.pkg.text("mimetype")?.startsWith("application/vnd.oasis.opendocument.text")) {
+      throw new Error("This is an OpenDocument (.odt) file. Save it as .docx, then open it again.");
+    }
     throw new Error("Not a WordprocessingML package: no main document part");
   }
 
   private readXmlOptional(part: string) {
     const text = this.pkg.text(part);
     if (text === undefined) return undefined;
-    return parseXml(text);
+    const root = parseXml(text);
+    normalizeMeasures(root, text);
+    return root;
   }
 }

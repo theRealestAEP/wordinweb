@@ -17,6 +17,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { blankDocxBytes } from "@wordinweb/server";
 import { InMemoryBundleStore, type DocBundle } from "@wordinweb/collab/client";
 import { DocxDocument } from "@wordinweb/core";
+import { DocxDocument as EditorDocument } from "wordinweb";
 import { LocalEditor, LOCAL_AUTOSAVE_KEY } from "../src/local-editor";
 
 let mounted: { root: Root; host: HTMLElement }[] = [];
@@ -125,6 +126,60 @@ describe("local editor persistence", () => {
     const host2 = render(editor(store, { initialBytes: undefined }));
     for (let i = 0; i < 200 && !(host2.textContent ?? "").includes("PERSISTME"); i++) await tick();
     expect(host2.textContent, "the restored editor must show the typed text").toContain("PERSISTME");
+  });
+
+  describe("while an autosave is still compressing", () => {
+    /** Hold every async save at the point where its snapshot is taken. */
+    function holdAsyncSaves() {
+      const held: (() => void)[] = [];
+      const spy = vi.spyOn(EditorDocument.prototype, "saveAsync").mockImplementation(function (this: EditorDocument) {
+        const snapshot = this.save();
+        return new Promise((resolve) => held.push(() => resolve(snapshot)));
+      });
+      return { held, spy };
+    }
+    afterEach(() => { vi.restoreAllMocks(); });
+
+    it("leaving the screen still lands the last edits, and the older save cannot replace them", async () => {
+      const { held } = holdAsyncSaves();
+      const store = new InMemoryBundleStore();
+      const host = render(editor(store));
+      for (let i = 0; i < 100 && held.length === 0; i++) await tick();
+      expect(held).toHaveLength(1);
+      await typeText(host, "LASTEDIT");
+      unmountAll();
+      await tick();
+      held.forEach((release) => release());
+      await tick();
+      expect(docText((await store.get(LOCAL_AUTOSAVE_KEY))!.confirmedBytes)).toContain("LASTEDIT");
+    });
+
+    it("leaving the screen lands the edits that save was carrying", async () => {
+      const { held } = holdAsyncSaves();
+      const store = new InMemoryBundleStore();
+      const host = render(editor(store, { autosaveMs: 200 }));
+      await typeText(host, "INFLIGHT");
+      for (let i = 0; i < 100 && held.length === 0; i++) await tick();
+      expect(held).toHaveLength(1);
+      unmountAll(); // the page is gone before the async save finishes
+      await tick();
+      expect(docText((await store.get(LOCAL_AUTOSAVE_KEY))!.confirmedBytes)).toContain("INFLIGHT");
+    });
+
+    it("File > New is not undone by the older save", async () => {
+      const { held } = holdAsyncSaves();
+      const store = new InMemoryBundleStore();
+      const host = render(editor(store, { autosaveMs: 200 }));
+      await typeText(host, "OLDDOC");
+      for (let i = 0; i < 100 && held.length === 0; i++) await tick();
+      expect(held).toHaveLength(1);
+      await click(byId(host, "file-menu"));
+      await click(byId(host, "file-new"));
+      await tick();
+      held[0]();
+      await tick();
+      expect(await store.get(LOCAL_AUTOSAVE_KEY)).toBeNull();
+    });
   });
 
   it("a failed autosave raises the banner instead of being swallowed", async () => {

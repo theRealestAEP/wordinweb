@@ -1,4 +1,5 @@
 import { unzipSync, strFromU8 } from "fflate";
+import { unsupportedFileMessage } from "./parse/file-type.js";
 
 /** Fixed mtime for every zip entry we write (2020-01-01T00:00:00Z). Without
  * it fflate stamps `new Date()` at 2-second DOS granularity, so two save()
@@ -19,19 +20,26 @@ export class Package {
   private files: Record<string, Uint8Array>;
 
   constructor(data: Uint8Array) {
-    this.files = unzipSync(data);
+    const unsupported = unsupportedFileMessage(data);
+    if (unsupported) throw new Error(unsupported);
     let total = 0;
     let entries = 0;
-    for (const name in this.files) {
-      entries++;
-      total += this.files[name].length;
-      if (entries > DEFAULT_ZIP_LIMITS.maxEntries) {
-        throw new Error(`zip has too many entries (> ${DEFAULT_ZIP_LIMITS.maxEntries})`);
-      }
-      if (total > DEFAULT_ZIP_LIMITS.maxTotalUncompressed) {
-        throw new Error(`zip uncompressed size exceeds ${DEFAULT_ZIP_LIMITS.maxTotalUncompressed} bytes`);
-      }
-    }
+    this.files = unzipSync(data, {
+      // fflate calls this before it unpacks each entry, so an oversized
+      // package is refused before it takes the memory. A stored entry takes
+      // its compressed size, whatever original size it declares.
+      filter: (entry) => {
+        entries++;
+        total += Math.max(entry.size, entry.originalSize);
+        if (entries > DEFAULT_ZIP_LIMITS.maxEntries) {
+          throw new Error(`zip has too many entries (> ${DEFAULT_ZIP_LIMITS.maxEntries})`);
+        }
+        if (total > DEFAULT_ZIP_LIMITS.maxTotalUncompressed) {
+          throw new Error(`zip uncompressed size exceeds ${DEFAULT_ZIP_LIMITS.maxTotalUncompressed} bytes`);
+        }
+        return true;
+      },
+    });
   }
 
   static from(data: ArrayBuffer | Uint8Array): Package {
