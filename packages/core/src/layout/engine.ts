@@ -230,6 +230,9 @@ type ResolvedFrame = NonNullable<ParaProps["frame"]> & {
 
 interface InternalPage {
   items: PageItem[];
+  /** Items put at the front of `items` to paint under the text. Each one moves
+   * the items a resume point counted (see bodySplit). */
+  underlayCount?: number;
   /** Text-box lines hidden past a noAutofit box's bottom edge; see
    * LaidOutPage.hiddenText. */
   hiddenText?: TextItem[];
@@ -257,12 +260,18 @@ interface InternalPage {
    * a document/section start — space-before drops at its top; section-start
    * pages keep the carry-remainder rule and the doc start keeps full before. */
   softTop: boolean;
+  /** Section the page was opened under. It picks the header/footer variant and
+   * any page-number restart; `sp` moves on when a continuous section joins. */
+  openSp: SectionProps;
   /** The header outgrew the nominal top margin and pushed bodyTop below it. */
   headerGrown?: boolean;
   colXs: number[];
   colWidths: number[];
   hfStart?: number;
   openingFlowOverlapApplied?: boolean;
+  /** Its opening paragraph reserved a second line, so the finished body may be
+   * lifted (applyOpeningFlowOverlap): a relay lays this page whole. */
+  openingReserved?: boolean;
   openingColumnReserve?: number;
   /** Footnote content bound to each column, emitted above bodyBottom at the end. */
   footnotes: { items: PageItem[]; height: number; column: number }[];
@@ -307,7 +316,6 @@ interface LayoutSnapshot {
   sp: SectionProps;
   lastParaSpacingAfter: number;
   lastParaAfterPad: number;
-  sectionFirstPagePhys: number;
   suppressNextSpaceBefore: boolean;
   docGridDropBefore: boolean;
   bannerSlotUsed: number;
@@ -328,7 +336,6 @@ interface LayoutSnapshot {
 interface IncrState {
   col: number;
   y: number;
-  sectionFirstPagePhys: number;
   lastParaSpacingAfter: number;
   lastParaAfterPad: number;
   lastParaWasEmpty: boolean;
@@ -341,6 +348,7 @@ interface IncrState {
   /** Compact immutable snapshots; restored to Map/Set only when resuming. */
   counters: Array<[number, number[]]>;
   seenNumIds: number[];
+  placedFootnotes: number[];
   /** Setup fields of the (empty) page the resume block starts on, so it can be
    * rebuilt without re-running newPage's section/hf logic. */
   page: {
@@ -351,6 +359,7 @@ interface IncrState {
     bodyBottom: number;
     bandTop: number;
     softTop: boolean;
+    openSp: SectionProps;
     headerGrown?: boolean;
     headerRel?: string;
     footerRel?: string;
@@ -363,17 +372,18 @@ interface IncrState {
 }
 
 interface IncrPoint {
+  /** Block index counted across every section (see Engine.sectionStart). */
   blockIdx: number;
-  /** Which section `blockIdx` indexes into. The incremental relay only ever
-   * runs on single-section documents and always sees 0; the page window also
-   * covers multi-section documents, and rebuilds resume inside this section
-   * and then continue through the ones after it. */
+  /** The section holding that block. A resume finishes this section and then
+   * continues through the ones after it. */
   sectionIndex: number;
   pageCount: number;
   /** Number of body items already emitted before this block. This lets an
    * edit resume at a clean block boundary inside a dense page instead of
    * replaying every earlier block on that page. */
   pageItemCount: number;
+  /** The page's underlayCount at that moment. */
+  underlayCount: number;
   /** The page was paginated but not painted (see canPaginateOnly), so
    * pageItemCount is 0 for want of items rather than for want of content: once
    * the window rebuilds that page it will hold items this block sits after.
@@ -402,6 +412,11 @@ export interface IncrData {
   seqAssigned: WeakMap<object, string>;
   refFieldPosition: WeakMap<object, "above" | "below">;
   refFieldParaNumber: WeakMap<object, string>;
+  /** Note id -> number. Every mark after a changed number is stale. */
+  footnoteNumbers: Map<number, number>;
+  endnoteNumbers: Map<number, number>;
+  /** Bookmark -> text its REF fields showed. The fields can sit on any page. */
+  refTexts: Map<string, string | undefined>;
   /** Mail-merge record this layout painted (mergeRecordKey; "" for none).
    *
    * Stepping to the next record changes NO blocks — the document XML is
@@ -560,7 +575,6 @@ class Engine {
   private col = 0;
   private y = 0;
   private sp!: SectionProps;
-  private sectionFirstPagePhys = 0;
   /** Previous paragraph's spacing-after: Word collapses it against the next
    * paragraph's spacing-before (larger wins), verified against Word PDFs. */
   private lastParaSpacingAfter = 0;
@@ -661,7 +675,7 @@ class Engine {
    * breakParagraph's verticalGridResync). */
   private verticalGridFlow = false;
 
-  // ---- Incremental layout (single-section, see run/tailSnapshot) ----
+  // ---- Incremental layout ----
   /** Per top-level block content signature, recorded during a captured layout
    * so the next incremental layout can find the first changed block. */
   private incrSigs: string[] | null = null;
@@ -685,9 +699,14 @@ class Engine {
   private incrConvergeBlockIdx = -1;
   private incrConvergePageIdx = -1;
   private incrConvergeItemDelta = 0;
+  private incrConvergeUnderlayDelta = 0;
+  /** The converged page lacks its upper part, so item counts on it mean nothing. */
+  private incrConvergePaintless = false;
   private incrConvergePrevPointPageIdx = -1;
-  private incrPrevWindow?: LayoutWindow;
   private incrPageShift = 0;
+  /** Like incrPageShift for the displayed number. Zero after a section that
+   * restarts page numbering. */
+  private incrDisplayShift = 0;
   /** New block indices are old indices plus this value after a structural
    * split, so convergence compares the same semantic suffix boundary. */
   private incrBlockDelta = 0;
@@ -701,6 +720,8 @@ class Engine {
   private windowFullRun = false;
   /** Section currently being laid; stamped onto each capture point. */
   private curSectionIndex = 0;
+  /** sectionStart(curSectionIndex). */
+  private curSectionStart = 0;
   private windowActive = false;
   /** This run is an edit relay whose result inherits the previous run's page
    * window, so its pages past the window are discarded exactly as a full run's
@@ -734,8 +755,28 @@ class Engine {
   private layoutSectionsFrom(from: number, prevSp: SectionProps | null): void {
     const sections = this.doc.sections;
     for (let sectionIndex = from; sectionIndex < sections.length; sectionIndex++) {
+      if (this.flowDone()) return;
       prevSp = this.layoutSectionWithBoundary(sections, sectionIndex, prevSp);
     }
+  }
+
+  /** Index of a section's first block, counting blocks across all sections. */
+  private sectionStart(sectionIndex: number): number {
+    let start = 0;
+    for (let i = 0; i < sectionIndex; i++) start += this.doc.sections[i].blocks.length;
+    return start;
+  }
+
+  /** Finish the section a resume point sits in, then lay the ones after it
+   * through the normal boundary path. Entering below layoutSection is what the
+   * single-column bar in incrEligible buys: there is no balancing pass wrapped
+   * around the section for this to skip. */
+  private layoutFrom(resume: IncrPoint): void {
+    const section = this.doc.sections[resume.sectionIndex];
+    this.curSectionIndex = resume.sectionIndex;
+    this.curSectionStart = this.sectionStart(resume.sectionIndex);
+    this.layoutBlocks(section.blocks, resume.blockIdx - this.curSectionStart);
+    this.layoutSectionsFrom(resume.sectionIndex + 1, section.props);
   }
 
   /** Rebuild a contiguous page range from the closest page-top resume point. */
@@ -757,25 +798,19 @@ class Engine {
     this.physBase = resume.pageCount;
     this.displayBase = resume.state.page.displayNumber - 1;
     this.materializeEndPage = endPage;
-    this.bookmarkPages = new Map(data.bookmarks);
-    this.bookmarkPageIndices = new Map(data.bookmarkPageIndices);
     this.seqCounters = new Map(data.seqCounters);
     this.seqAssigned = data.seqAssigned;
     this.refFieldPosition = data.refFieldPosition;
     this.refFieldParaNumber = data.refFieldParaNumber;
     this.restoreIncrState(resume.state, []);
-    // Finish the section the point sits in, then lay the ones after it through
-    // the normal boundary path. Entering below layoutSection is what the
-    // single-column bar in windowEligible buys: there is no balancing pass
-    // wrapped around the section for this to skip.
-    const sections = this.doc.sections;
-    this.curSectionIndex = resume.sectionIndex;
-    this.layoutBlocks(sections[resume.sectionIndex].blocks, resume.blockIdx);
-    this.layoutSectionsFrom(resume.sectionIndex + 1, sections[resume.sectionIndex].props);
+    this.layoutFrom(resume);
 
+    // After the blocks: a bookmark already in the map does not tag its line.
+    this.bookmarkPages = data.bookmarks;
+    this.bookmarkPageIndices = data.bookmarkPageIndices;
     if (resume.pageCount === 0 && resume.blockIdx === 0) this.applyOpeningFlowOverlap();
     this.emitColumnSeparators();
-    this.finalizeHeadersFooters();
+    this.finalizeHeadersFooters(data.pages.length);
     this.rewritePageRefs(this.pages);
     this.applySectionVAlign();
     if (this.windowModel) {
@@ -825,7 +860,7 @@ class Engine {
       if (headerHeight !== page.headerHeight || footerHeight !== page.footerHeight) return null;
     }
 
-    this.finalizeHeadersFooters(false);
+    this.finalizeHeadersFooters(this.pages.length, false);
     const publicPages = this.pages.map((page) => laidOutPage(page));
     const result: LayoutResult = {
       pages: publicPages,
@@ -886,15 +921,14 @@ class Engine {
   }
 
   private startRun(): void {
-    // The relay and the window both run off capture points, but they do not
-    // need the same document. The relay diffs block signatures against one
-    // section's block list, so it stays single-section; the window only ever
-    // replays forward from a point, which works across section boundaries.
+    // The relay and the window both run off capture points. The window also
+    // rebuilds pages on their own, which does not place footnotes.
     const relayOk = this.incrEligible();
-    const windowOk = this.windowModel && this.windowEligible();
-    if (relayOk || windowOk) { this.incrPoints = []; this.incrLastPointPage = -1; }
+    const windowOk = this.windowModel && relayOk && !this.hasNotes();
     if (relayOk) {
-      const blocks = this.doc.sections[0].blocks;
+      this.incrPoints = [];
+      this.incrLastPointPage = -1;
+      const blocks = this.bodyBlocks();
       this.incrSigs = blocks.map((b) => this.blockSig(b));
       this.incrLastNumberingUse = this.lastNumberingUse(blocks);
     }
@@ -914,6 +948,7 @@ class Engine {
       const section = sections[sectionIndex];
       const sp = section.props;
       this.curSectionIndex = sectionIndex;
+      this.curSectionStart = this.sectionStart(sectionIndex);
       // A continuous section shares the page: restart the column band at the
       // current cursor. (Requires matching page geometry, and the previous
       // band must have ended in its first column - Word balances columns
@@ -1064,7 +1099,7 @@ class Engine {
     this.placeEndnotes();
     this.emitFootnoteAreas();
     this.emitColumnSeparators();
-    this.finalizeHeadersFooters();
+    this.finalizeHeadersFooters(this.pages.length);
     this.rewritePageRefs(this.pages);
     this.applySectionVAlign();
     this.releaseDiscardedPages();
@@ -1089,6 +1124,9 @@ class Engine {
         seqAssigned: this.seqAssigned,
         refFieldPosition: this.refFieldPosition,
         refFieldParaNumber: this.refFieldParaNumber,
+        footnoteNumbers: this.footnoteNumbers,
+        endnoteNumbers: this.endnoteNumbers,
+        refTexts: new Map([...this.refTargets].map((name) => [name, this.refBookmarkText(name)])),
         mergeKey: mergeRecordKey(this.mergeRecord),
       } satisfies IncrData;
     }
@@ -1159,48 +1197,23 @@ class Engine {
     page.openingFlowOverlapApplied = true;
   }
 
-  // ---------- incremental layout (single-section prefix reuse) ----------
+  // ---------- incremental layout ----------
 
   private _incrFeatureOk: boolean | null = null;
 
-  /** Whether this document is in the envelope the incremental path handles:
-   * one section, no notes, single column, upright flow, no line numbering /
-   * mirror margins / vertical alignment, and no positioned/floating content or
-   * cross-page reference fields (scanned once). Everything else falls back to a
-   * full layout. */
-  private incrEligible(): boolean {
-    if (this.incrAbort) return false;
-    if (this.doc.sections.length !== 1) return false;
-    if (this.doc.footnotes.size > 0 || this.doc.endnotes.size > 0) return false;
-    if (this.doc.mirrorMargins) return false;
-    const sp = this.doc.sections[0].props;
-    if (sp.columns.count > 1) return false;
-    if (sp.textDirection === "tbRl") return false;
-    if (sp.vAlign && sp.vAlign !== "top") return false;
-    if (sp.lineNumbering) return false;
-    if (this._incrFeatureOk === null) {
-      this._incrFeatureOk =
-        !this.hasDisqualifyingFeature(this.doc.docRoot) && !this.hfHasTotalField() && !this.hfHasStyleRef();
-    }
-    return this._incrFeatureOk;
-  }
-
-  /** Whether the page window can rebuild this document from capture points.
+  /** Whether this document is in the envelope that capture points can rebuild:
+   * single column, upright flow, no line numbering / mirror margins / vertical
+   * alignment, no positioned frames or floating tables, and no body page total
+   * or header STYLEREF (scanned once). Everything else gets a full layout.
    *
-   * Same envelope as the incremental relay except for the section count: a
-   * rebuild resumes inside one section and then lays the sections after it
-   * through the ordinary boundary path, so several sections are fine. Every
-   * section has to clear the per-section bars, though — the relay only ever
-   * checked section 0 because that was the only one it could see.
-   *
-   * Single-column is the load-bearing one. A rebuild re-enters the flow at a
+   * Single-column is the load-bearing one. A resume re-enters the flow at a
    * block, below the column-balancing pass that layoutSection wraps around a
    * whole section, so a balanced section could not be reproduced from a point
    * inside it. balanceEligible is false without a second column, which keeps
    * that pass out of the picture entirely. */
-  private windowEligible(): boolean {
+  private incrEligible(): boolean {
     if (this.incrAbort) return false;
-    if (this.doc.footnotes.size > 0 || this.doc.endnotes.size > 0) return false;
+    if (this.doc.sections.length === 0) return false;
     if (this.doc.mirrorMargins) return false;
     for (const section of this.doc.sections) {
       const sp = section.props;
@@ -1210,15 +1223,22 @@ class Engine {
       if (sp.lineNumbering) return false;
     }
     if (this._incrFeatureOk === null) {
-      this._incrFeatureOk =
-        !this.hasDisqualifyingFeature(this.doc.docRoot) && !this.hfHasTotalField() && !this.hfHasStyleRef();
+      this._incrFeatureOk = !this.hasDisqualifyingFeature(this.doc.docRoot) && !this.hfHasStyleRef();
     }
     return this._incrFeatureOk;
   }
 
+  private hasNotes(): boolean {
+    return this.doc.footnotes.size > 0 || this.doc.endnotes.size > 0;
+  }
+
+  private bodyBlocks(): Block[] {
+    return this.doc.sections.flatMap((section) => section.blocks);
+  }
+
   /** A NUMPAGES/SECTIONPAGES field in a header/footer shows the whole-document
-   * page count on EVERY page. The tail-only relay finalizes headers/footers over
-   * just the relaid pages, so it cannot resolve that total — disqualify. */
+   * page count on EVERY page, so a relay that changes the count cannot keep the
+   * pages it did not lay. */
   private hfHasTotalField(): boolean {
     const scan = (blocks: Block[]): boolean => {
       for (const b of blocks) {
@@ -1324,15 +1344,18 @@ class Engine {
    * retain whole-page reuse; intra-page points retain the already-laid body
    * prefix so editing a short block on a dense page does not replay every
    * preceding paragraph. */
-  private capturePoint(blockIdx: number): void {
+  private capturePoint(sectionBlockIdx: number): void {
     if (this.incrAbort || !this.incrPoints || this.balMeasuring) return;
     const p = this.cur;
     if (
       this.col !== 0 ||
-      p.bands.length !== 1 ||
       (this.floats.get(p)?.length ?? 0) !== 0 ||
-      p.footnotes.length !== 0
+      p.footnotes.length !== 0 ||
+      p.hiddenText ||
+      p.openingReserved ||
+      this.anchorsAhead.size !== 0
     ) return;
+    const blockIdx = this.curSectionStart + sectionBlockIdx;
     const atPageTop = p.items.length === 0 && Math.abs(this.y - p.bodyTop) < 1e-6;
     const globalPageIdx = this.pages.length - 1 + this.physBase;
     // Numbering state grows throughout long legal documents. Keep every page
@@ -1368,12 +1391,12 @@ class Engine {
       sectionIndex: this.curSectionIndex,
       pageCount: globalPageIdx,
       pageItemCount: p.items.length,
+      underlayCount: p.underlayCount ?? 0,
       // Not "no items yet" but "no items at all": see IncrPoint.paintless.
       ...(p.discarded && !atPageTop ? { paintless: true as const } : {}),
       state: {
         col: this.col,
         y: this.y,
-        sectionFirstPagePhys: this.sectionFirstPagePhys,
         lastParaSpacingAfter: this.lastParaSpacingAfter,
         lastParaAfterPad: this.lastParaAfterPad,
         lastParaWasEmpty: this.lastParaWasEmpty,
@@ -1385,6 +1408,7 @@ class Engine {
         bannerSlotUsed: this.bannerSlotUsed,
         counters: Array.from(this.counters, ([k, v]) => [k, [...v]] as [number, number[]]),
         seenNumIds: [...this.seenNumIds],
+        placedFootnotes: [...this.placedFootnotes],
         page: {
           sp: p.sp,
           physIndex: p.physIndex,
@@ -1393,6 +1417,7 @@ class Engine {
           bodyBottom: p.bodyBottom,
           bandTop: p.bandTop,
           softTop: p.softTop,
+          openSp: p.openSp,
           headerGrown: p.headerGrown,
           headerRel: p.headerRel,
           footerRel: p.footerRel,
@@ -1411,16 +1436,18 @@ class Engine {
     if (this.incrPrevPoints && blockIdx > this.incrFirstDirty) {
       const pp = this.incrPrevPoints.get(blockIdx);
       const pageShift = pp ? globalPageIdx - pp.pageCount : 0;
+      const displayShift = pp ? p.displayNumber - pp.state.page.displayNumber : 0;
       // Converging mid-page splices the old page's body from pp.pageItemCount,
       // which a paintless point cannot supply. At a page top the count is a
       // true zero either way and the whole old page is reused, so only the
       // mid-page form has to wait for the next point.
       const ppUsable = pp !== undefined && (!pp.paintless || atPageTop);
-      if (pp && ppUsable && this.statesMatch(pp.state, pageShift, blockIdx)) {
+      if (pp && ppUsable && (pageShift !== 0 || displayShift === 0) && this.statesMatch(pp.state, blockIdx)) {
         __incrStats.convergedBlock = blockIdx;
         __incrStats.convergedPage = globalPageIdx;
         __incrStats.pageShift = pageShift;
         this.incrPageShift = pageShift;
+        this.incrDisplayShift = displayShift;
         this.incrConvergePrevPointPageIdx = pp.pageCount;
         this.incrLastPointPage = globalPageIdx;
         this.incrPoints.push(snapshot());
@@ -1432,16 +1459,30 @@ class Engine {
           this.incrConvergePrevPageIdx = pp.pageCount;
           this.pages.pop();
         } else {
-          this.incrPrevWindow?.materialize([pp.pageCount]);
           const oldPage = this.incrPrevPages?.[pp.pageCount];
           if (!oldPage) return;
           const freshCount = p.items.length;
           const oldBodyEnd = oldPage.hfStart ?? oldPage.items.length;
-          p.items.push(...oldPage.items.slice(pp.pageItemCount, oldBodyEnd));
+          const split = bodySplit(oldPage, pp);
+          this.incrConvergePaintless = p.discarded === true;
+          if (oldPage.discarded) {
+            // Its body is gone, and a rebuild now would lay the edited
+            // document. The next window rebuilds this page whole.
+            p.discarded = true;
+          } else {
+            p.items.unshift(...oldPage.items.slice(0, split.start));
+            p.items.push(...oldPage.items.slice(split.end, oldBodyEnd));
+          }
+          if (oldPage.hiddenText) p.hiddenText = oldPage.hiddenText;
+          // Continuous sections that join the page below this block.
+          p.sp = oldPage.sp;
+          p.bands.push(...oldPage.bands.slice(pp.state.page.bands.length));
           this.incrConvergePrevPageIdx = pp.pageCount + 1;
           this.incrConvergeBlockIdx = blockIdx;
           this.incrConvergePageIdx = globalPageIdx;
           this.incrConvergeItemDelta = freshCount - pp.pageItemCount;
+          this.incrConvergeUnderlayDelta = (p.underlayCount ?? 0) - pp.underlayCount;
+          p.underlayCount = (p.underlayCount ?? 0) + split.start;
         }
         return;
       }
@@ -1453,12 +1494,11 @@ class Engine {
   /** True when the current engine state at a clean page top exactly matches a
    * prev-layout capture point — i.e. the relaid tail has re-converged and the
    * rest of the layout is guaranteed identical. */
-  private statesMatch(s: IncrState, pageShift = 0, blockIdx = 0): boolean {
+  private statesMatch(s: IncrState, blockIdx: number): boolean {
     const p = this.cur;
     if (
       this.col !== s.col ||
       this.y !== s.y ||
-      this.sectionFirstPagePhys !== s.sectionFirstPagePhys ||
       this.lastParaSpacingAfter !== s.lastParaSpacingAfter ||
       this.lastParaAfterPad !== s.lastParaAfterPad ||
       this.lastParaWasEmpty !== s.lastParaWasEmpty ||
@@ -1468,8 +1508,7 @@ class Engine {
       this.gridResyncPending !== s.gridResyncPending ||
       this.verticalGridFlow !== s.verticalGridFlow ||
       this.bannerSlotUsed !== s.bannerSlotUsed ||
-      p.physIndex !== s.page.physIndex + pageShift ||
-      p.displayNumber !== s.page.displayNumber + pageShift ||
+      p.softTop !== s.page.softTop ||
       p.bodyTop !== s.page.bodyTop ||
       p.bodyBottom !== s.page.bodyBottom
     ) {
@@ -1486,6 +1525,8 @@ class Engine {
     const newSeen = [...this.seenNumIds].filter(numIdActive);
     if (oldSeen.length !== newSeen.length) return false;
     for (const id of oldSeen) if (!this.seenNumIds.has(id)) return false;
+    if (s.placedFootnotes.length !== this.placedFootnotes.size) return false;
+    for (const id of s.placedFootnotes) if (!this.placedFootnotes.has(id)) return false;
     const oldCounters = new Map(s.counters);
     const counterKeys = new Set([...oldCounters.keys(), ...this.counters.keys()]);
     for (const key of counterKeys) {
@@ -1510,6 +1551,7 @@ class Engine {
       bodyTop: ps.bodyTop,
       bandTop: ps.bandTop,
       softTop: ps.softTop,
+      openSp: ps.openSp,
       bodyBottom: ps.bodyBottom,
       headerGrown: ps.headerGrown,
       headerRel: ps.headerRel,
@@ -1529,7 +1571,6 @@ class Engine {
     this.doc.charGridEa = ps.sp.docGridCharGrid === true;
     this.col = s.col;
     this.y = s.y;
-    this.sectionFirstPagePhys = s.sectionFirstPagePhys;
     this.lastParaSpacingAfter = s.lastParaSpacingAfter;
     this.lastParaAfterPad = s.lastParaAfterPad;
     this.lastParaWasEmpty = s.lastParaWasEmpty;
@@ -1541,6 +1582,7 @@ class Engine {
     this.bannerSlotUsed = s.bannerSlotUsed;
     this.counters = new Map(s.counters.map(([k, v]) => [k, [...v]]));
     this.seenNumIds = new Set(s.seenNumIds);
+    this.placedFootnotes = new Set(s.placedFootnotes);
   }
 
   /** Drop positioned items for pages behind the opening window, keeping the
@@ -1633,22 +1675,17 @@ class Engine {
   /** Clone a retained suffix page onto its new physical/display number. Body
    * items and page-border items stay identical; headers and footers are removed
    * so the final pass can rebuild PAGE fields against the shifted number. */
-  private shiftRetainedPage(page: InternalPage, pageShift: number): InternalPage | null {
+  private shiftRetainedPage(page: InternalPage, pageShift: number, displayShift: number): InternalPage | null {
     if (page.hfStart === undefined) return null;
     const physIndex = page.physIndex + pageShift;
-    const displayNumber = page.displayNumber + pageShift;
-    const isFirstOfSection = physIndex === this.sectionFirstPagePhys;
-    const useEven = this.doc.evenAndOddHeaders && displayNumber % 2 === 0;
-    const headerRel = page.sp.titlePage && isFirstOfSection
-      ? page.sp.headerRefs.first
-      : useEven
-        ? page.sp.headerRefs.even
-        : page.sp.headerRefs.default;
-    const footerRel = page.sp.titlePage && isFirstOfSection
-      ? page.sp.footerRefs.first
-      : useEven
-        ? page.sp.footerRefs.even
-        : page.sp.footerRefs.default;
+    const displayNumber = page.displayNumber + displayShift;
+    const variant = page.openSp.titlePage && !page.softTop
+      ? "first"
+      : this.doc.evenAndOddHeaders && displayNumber % 2 === 0
+        ? "even"
+        : "default";
+    const headerRel = page.openSp.headerRefs[variant];
+    const footerRel = page.openSp.footerRefs[variant];
     const shifted: InternalPage = {
       ...page,
       items: page.items.slice(0, page.hfStart),
@@ -1711,7 +1748,12 @@ class Engine {
     // frame, section, or note, so avoid rescanning the complete XML tree.
     if (sameModel) this._incrFeatureOk = true;
     if (!this.incrEligible()) return fallback("ineligible");
-    const blocks = this.doc.sections[0].blocks;
+    const blocks = this.bodyBlocks();
+    this.assignNoteNumbers();
+    if (
+      !sameNumbers(this.footnoteNumbers, inc.footnoteNumbers) ||
+      !sameNumbers(this.endnoteNumbers, inc.endnoteNumbers)
+    ) return fallback("note-numbers");
 
     let newSigs: string[] | null = null;
     let firstDirty = 0;
@@ -1814,6 +1856,9 @@ class Engine {
     }
 
     if (newSigs === null) {
+      // The hint names no body block, so the edit may be inside a note, which
+      // no body signature covers.
+      if (this.hasNotes()) return fallback("note-edit");
       newSigs = blocks.map((b) => this.blockSig(b));
       firstDirty = 0;
       const n = Math.min(newSigs.length, inc.sigs.length);
@@ -1838,27 +1883,41 @@ class Engine {
       }
     }
 
-    // Latest captured point at or before the first changed block.
+    // The block before the change can depend on it: keep-with-next, a floating
+    // shape it wraps around, or a section break that reads the first block.
+    const resumeLimit = Math.max(0, firstDirty - 1);
+    // A merge removed the block after the change. Its point would otherwise
+    // stand in for the block that moved up into its place.
+    const prevPoints = this.incrBlockDelta < 0
+      ? inc.points.filter((pt) => pt.blockIdx !== firstDirty + 1)
+      : inc.points;
     let rp: IncrPoint | undefined;
-    for (const pt of inc.points) {
-      if (pt.blockIdx <= firstDirty) rp = pt;
+    for (const pt of prevPoints) {
+      if (pt.blockIdx <= resumeLimit) rp = pt;
       else break;
     }
     if (!rp || rp.pageCount >= inc.pages.length) return fallback("resume-point");
     const prefixCount = rp.pageCount;
-    // A paintless point cannot say how much of its page precedes the resume
-    // block, so the relay cannot seed the page with that prefix — it resumes
-    // mid-page holding nothing, and hands the page to the window to rebuild
-    // whole. Resuming from the last PAINTED point instead would mean walking
-    // back to the window itself, which for an edit late in a long document is
-    // most of the document (measured: 3,341 blocks against 109).
-    const prefixItems = rp.paintless ? [] : inc.pages[prefixCount].items.slice(0, rp.pageItemCount);
-    if (!rp.paintless) prev._window?.materialize([prefixCount]);
+    // Without the items above the resume block (a paintless point, or a page
+    // the window discarded), the relay resumes mid-page holding nothing and
+    // hands the page to the window to rebuild whole. Rebuilding it here would
+    // lay the edited document, which prev's item counts do not describe.
+    // Resuming from the last PAINTED point instead would mean walking back to
+    // the window itself, which for an edit late in a long document is most of
+    // the document (measured: 3,341 blocks against 109).
+    const resumePage = inc.pages[prefixCount];
+    const prefixGone = rp.paintless || resumePage.discarded;
+    const split = bodySplit(resumePage, rp);
+    const prefixItems = prefixGone ? [] : resumePage.items.slice(split.start, split.end);
 
     this.seqCounters = new Map(inc.seqCounters);
     this.seqAssigned = inc.seqAssigned;
     this.refFieldPosition = inc.refFieldPosition;
     this.refFieldParaNumber = inc.refFieldParaNumber;
+    this.refTargets = new Set(inc.refTexts.keys());
+    for (const [name, text] of inc.refTexts) {
+      if (this.refBookmarkText(name) !== text) return fallback("ref-text");
+    }
 
     this.physBase = prefixCount;
     this.displayBase = prefixCount > 0 ? inc.pages[prefixCount - 1].displayNumber : 0;
@@ -1867,9 +1926,8 @@ class Engine {
     this.incrLastPointPage = -1;
     const shiftedBlockIdx = (blockIdx: number): number =>
       blockIdx > this.incrBlockShiftAfter ? blockIdx + this.incrBlockDelta : blockIdx;
-    this.incrPrevPoints = new Map(inc.points.map((pt) => [shiftedBlockIdx(pt.blockIdx), pt]));
+    this.incrPrevPoints = new Map(prevPoints.map((pt) => [shiftedBlockIdx(pt.blockIdx), pt]));
     this.incrPrevPages = inc.pages;
-    this.incrPrevWindow = prev._window;
     // The window controller below is rebuilt only when prev had one; without it
     // nothing could rematerialize a page this run declines to paint.
     this.windowRelay = prev._window !== undefined;
@@ -1882,28 +1940,39 @@ class Engine {
     __incrStats.pageShift = 0;
     __incrStats.blocksLaid = 0;
     this.restoreIncrState(rp.state, prefixItems);
+    if (!prefixGone) this.cur.underlayCount = rp.underlayCount;
     // The resume page is missing everything above the resume block, so it is
     // not a page anyone may read; releaseDiscardedPages empties it and the
     // window controller lays it again in full on demand.
-    if (rp.paintless) this.cur.discarded = true;
-    this.layoutBlocks(blocks, rp.blockIdx);
+    if (prefixGone) this.cur.discarded = true;
+    this.layoutFrom(rp);
+    if (rp.pageCount === 0 && rp.blockIdx === 0) this.applyOpeningFlowOverlap();
+    if (this.incrConvergePrevPageIdx < 0) this.placeEndnotes(); // else the retained pages hold them
     if (this.incrAbort) return fallback("layout-abort");
 
-    const suffixStart = this.incrConvergePrevPageIdx >= 0 ? this.incrConvergePrevPageIdx : inc.pages.length;
+    const converged = this.incrConvergePrevPageIdx >= 0;
+    const suffixStart = converged ? this.incrConvergePrevPageIdx : inc.pages.length;
     const middleCount = this.pages.length;
-    const hasRetainedSuffix = suffixStart < inc.pages.length;
-    const pageShift = hasRetainedSuffix ? prefixCount + middleCount - suffixStart : 0;
-    if (hasRetainedSuffix && pageShift !== this.incrPageShift) return fallback("page-shift");
-    if (pageShift !== 0 && this.bodyHasPageField()) return fallback("body-page-field-shift");
+    const pageShift = converged ? prefixCount + middleCount - suffixStart : 0;
+    if (converged && pageShift !== this.incrPageShift) return fallback("page-shift");
+    if (this.incrDisplayShift !== 0 && this.bodyHasPageField()) return fallback("body-page-field-shift");
+    const totalPages = prefixCount + middleCount + inc.pages.length - suffixStart;
+    if (totalPages !== inc.pages.length && this.hfHasTotalField()) return fallback("page-total");
 
     const shiftedSuffix: InternalPage[] = [];
     if (pageShift !== 0) {
+      let displayShift = this.incrDisplayShift;
       for (const page of inc.pages.slice(suffixStart)) {
-        const shifted = this.shiftRetainedPage(page, pageShift);
+        if (!page.softTop && page.openSp.pageNumberStart !== undefined) displayShift = 0;
+        const shifted = this.shiftRetainedPage(page, pageShift, displayShift);
         if (!shifted) return fallback("shifted-header-footer");
         shiftedSuffix.push(shifted);
       }
     }
+    const outInternal = inc.pages.slice(0, prefixCount).concat(
+      this.pages,
+      pageShift !== 0 ? shiftedSuffix : inc.pages.slice(suffixStart),
+    );
 
     // Carry forward bookmarks outside the relaid middle and update those whose
     // targets moved. A moved bookmark only invalidates retained layout when a
@@ -1912,14 +1981,14 @@ class Engine {
     const mergedBookmarks = new Map(inc.bookmarks);
     const mergedBookmarkPageIndices = new Map(inc.bookmarkPageIndices);
     if (pageShift !== 0) {
+      // Includes the page the relay converged on: its lower part is retained.
       for (const [name, oldPageIndex] of inc.bookmarkPageIndices) {
-        if (oldPageIndex < suffixStart) continue;
-        const page = inc.pages[oldPageIndex];
-        if (!page) continue;
+        if (oldPageIndex < this.incrConvergePrevPointPageIdx) continue;
+        const page = outInternal[oldPageIndex + pageShift];
         mergedBookmarkPageIndices.set(name, oldPageIndex + pageShift);
         mergedBookmarks.set(
           name,
-          formatNumber(page.displayNumber + pageShift, PAGE_FMT[page.sp.pageNumberFormat ?? "decimal"] ?? "decimal"),
+          formatNumber(page.displayNumber, PAGE_FMT[page.sp.pageNumberFormat ?? "decimal"] ?? "decimal"),
         );
       }
     }
@@ -1952,7 +2021,6 @@ class Engine {
     // Post-passes cover the relaid middle. When the suffix moved to different
     // physical page numbers, rebuild its header/footer layer so PAGE fields and
     // even/odd variants follow the new numbering while body layout stays reused.
-    this.placeEndnotes();
     this.emitFootnoteAreas();
     this.emitColumnSeparators();
     this.bookmarkPages = mergedBookmarks;
@@ -1961,9 +2029,9 @@ class Engine {
     if (pageShift !== 0) {
       for (let i = 0; i < middleCount; i++) this.emitPageBorders(this.pages[i]);
       this.pages.push(...shiftedSuffix);
-      this.finalizeHeadersFooters(false);
+      this.finalizeHeadersFooters(totalPages, false);
     } else {
-      this.finalizeHeadersFooters();
+      this.finalizeHeadersFooters(totalPages);
     }
     this.rewritePageRefs(this.pages);
     if (this.incrAbort) return fallback("postpass-abort");
@@ -1984,38 +2052,39 @@ class Engine {
     const outPages = prev.pages.slice(0, prefixCount).concat(
       pageShift !== 0 ? this.pages.map((page) => laidOutPage(page)) : middle.concat(prev.pages.slice(suffixStart)),
     );
-    const outInternal = inc.pages.slice(0, prefixCount).concat(
-      pageShift !== 0 ? this.pages : this.pages.concat(inc.pages.slice(suffixStart)),
-    );
-    const shiftPoint = (pt: IncrPoint, itemDelta = 0): IncrPoint => ({
+    const shiftPoint = (pt: IncrPoint, itemDelta = 0, underlayDelta = 0): IncrPoint => ({
       ...pt,
       blockIdx: shiftedBlockIdx(pt.blockIdx),
       pageCount: pt.pageCount + pageShift,
       pageItemCount: pt.pageItemCount + itemDelta,
+      underlayCount: pt.underlayCount + underlayDelta,
       state: {
         ...pt.state,
         page: {
           ...pt.state.page,
           physIndex: pt.state.page.physIndex + pageShift,
-          displayNumber: pt.state.page.displayNumber + pageShift,
+          displayNumber: outInternal[pt.pageCount + pageShift].displayNumber,
         },
       },
     });
     const samePageTail =
       this.incrConvergeBlockIdx >= 0
-        ? inc.points
+        ? prevPoints
             .filter((pt) =>
               pt.pageCount === this.incrConvergePrevPointPageIdx &&
               shiftedBlockIdx(pt.blockIdx) > this.incrConvergeBlockIdx,
             )
-            .map((pt) => shiftPoint(pt, this.incrConvergeItemDelta))
+            .map((pt): IncrPoint => ({
+              ...shiftPoint(pt, this.incrConvergeItemDelta, this.incrConvergeUnderlayDelta),
+              ...(this.incrConvergePaintless ? { paintless: true } : {}),
+            }))
         : [];
-    const points = inc.points
-      .filter((pt) => pt.pageCount < prefixCount)
+    const points = prevPoints
+      .filter((pt) => pt.blockIdx < rp.blockIdx)
       .concat(
         this.incrPoints,
         samePageTail,
-        inc.points
+        prevPoints
           .filter((pt) => pt.pageCount >= suffixStart)
           .map((pt) => shiftPoint(pt)),
       );
@@ -2037,6 +2106,9 @@ class Engine {
         seqAssigned: this.seqAssigned,
         refFieldPosition: this.refFieldPosition,
         refFieldParaNumber: this.refFieldParaNumber,
+        footnoteNumbers: this.footnoteNumbers,
+        endnoteNumbers: this.endnoteNumbers,
+        refTexts: new Map([...this.refTargets].map((name) => [name, this.refBookmarkText(name)])),
         mergeKey: mergeRecordKey(this.mergeRecord),
       } satisfies IncrData,
       _incremental: true,
@@ -2184,7 +2256,6 @@ class Engine {
           ? this.pages[this.pages.length - 1].displayNumber + 1
           : this.displayBase + 1;
     }
-    if (sectionStart) this.sectionFirstPagePhys = physIndex;
 
     // w:mirrorMargins — on even (verso) pages the left/right margins swap and
     // the gutter moves to the inside (physical right) edge. Absorb the gutter
@@ -2222,6 +2293,7 @@ class Engine {
       bodyTop: Math.abs(sp.marginTop),
       bandTop: Math.abs(sp.marginTop),
       softTop: !sectionStart,
+      openSp: baseSp,
       // Same absolute reading for a negative w:bottom, which fixes the body
       // bottom |w:bottom| above the page edge and lets text run over the
       // footer. ECMA-consistent and symmetric with bodyTop, but no probe row
@@ -2235,10 +2307,9 @@ class Engine {
     };
 
     // Header/footer variant selection.
-    const isFirstOfSection = physIndex === this.sectionFirstPagePhys || sectionStart;
     const isEven = displayNumber % 2 === 0;
     const useEven = this.doc.evenAndOddHeaders && isEven;
-    if (sp.titlePage && isFirstOfSection) {
+    if (sp.titlePage && sectionStart) {
       page.headerRel = sp.headerRefs.first;
       page.footerRel = sp.footerRefs.first;
     } else if (useEven) {
@@ -2284,7 +2355,7 @@ class Engine {
     // the sweep, where our old four-row reserve put it at 184.52). Two
     // authored openings do sit lower; placeParagraph drops those once it can
     // inspect the opening paragraph.
-    if (sp.docGridLinePitch && isFirstOfSection) {
+    if (sp.docGridLinePitch && sectionStart) {
       this.docGridDropBefore = true;
     }
     if (sp.marginBottom >= 0) {
@@ -2489,7 +2560,6 @@ class Engine {
       sp: this.sp,
       lastParaSpacingAfter: this.lastParaSpacingAfter,
       lastParaAfterPad: this.lastParaAfterPad,
-      sectionFirstPagePhys: this.sectionFirstPagePhys,
       suppressNextSpaceBefore: this.suppressNextSpaceBefore,
       docGridDropBefore: this.docGridDropBefore,
       bannerSlotUsed: this.bannerSlotUsed,
@@ -2531,7 +2601,6 @@ class Engine {
     this.sp = s.sp;
     this.lastParaSpacingAfter = s.lastParaSpacingAfter;
     this.lastParaAfterPad = s.lastParaAfterPad;
-    this.sectionFirstPagePhys = s.sectionFirstPagePhys;
     this.suppressNextSpaceBefore = s.suppressNextSpaceBefore;
     this.docGridDropBefore = s.docGridDropBefore;
     this.bannerSlotUsed = s.bannerSlotUsed;
@@ -2784,6 +2853,8 @@ class Engine {
    * Only \p/\r-switched REF fields are recorded — plain refs are untouched. */
   private refFieldPosition = new WeakMap<object, "above" | "below">();
   private refFieldParaNumber = new WeakMap<object, string>();
+  /** Bookmarks that body REF fields name. */
+  private refTargets = new Set<string>();
   private assignRefContext(): void {
     // Pass 1: record each bookmark's first-seen paragraph ordinal (linear
     // document order) and whether that paragraph carries list numbering.
@@ -2823,10 +2894,11 @@ class Engine {
                 if (rc.kind !== "field") continue;
                 // Both REF and PAGEREF honour \p (position). PAGEREF \p shows
                 // "above"/"below" instead of the bookmark's page number.
-                const m = /^\s*(?:PAGE)?REF\s+([^\s\\]+)([\s\S]*)$/i.exec(rc.instruction);
+                const m = /^\s*(PAGE)?REF\s+([^\s\\]+)([\s\S]*)$/i.exec(rc.instruction);
                 if (!m) continue;
-                const target = m[1];
-                const rest = m[2];
+                const target = m[2];
+                const rest = m[3];
+                if (!m[1]) this.refTargets.add(target);
                 const tord = bmOrdinal.get(target);
                 if (tord === undefined) continue;
                 if (/\\p(\s|$)/i.test(rest)) {
@@ -3246,22 +3318,31 @@ class Engine {
     this.lastParaAfterPad = 0;
     for (const id of ids) {
       this.selfNoteMark = this.endnoteMark(id);
-      this.layoutBlocks(this.doc.endnotes.get(id) ?? []);
+      // Straight to the blocks: capture points index the body.
+      const blocks = this.doc.endnotes.get(id) ?? [];
+      this.prepareBlockFlow(0);
+      for (let i = 0; i < blocks.length; i++) this.layoutBlock(blocks, i);
     }
     this.selfNoteMark = undefined;
   }
 
   // ---------- block flow ----------
 
+  /** The rest of the document is not needed: the tail re-converged and the
+   * suffix is reused, or a window rebuild has its last page. */
+  private flowDone(): boolean {
+    return (
+      this.incrConvergePrevPageIdx >= 0 ||
+      (this.materializeEndPage >= 0 && this.pages.length - 1 + this.physBase > this.materializeEndPage)
+    );
+  }
+
   private layoutBlocks(blocks: Block[], startIdx = 0): void {
     this.prepareBlockFlow(startIdx);
     for (let i = startIdx; i < blocks.length; i++) {
-      if (
-        this.materializeEndPage >= 0 &&
-        this.pages.length - 1 + this.physBase > this.materializeEndPage
-      ) return;
+      if (this.flowDone()) return;
       if (this.incrPoints) this.capturePoint(i);
-      if (this.incrConvergePrevPageIdx >= 0) return; // tail re-converged; suffix reused
+      if (this.flowDone()) return;
       this.layoutBlock(blocks, i);
     }
   }
@@ -3337,7 +3418,7 @@ class Engine {
         // so the reservation only ever moved the FLOW, and it moved it far
         // enough to spill the document's break-only paragraph onto a 23rd page.
         const docStartEmpty =
-          this.pages.length === 1 &&
+          this.cur.physIndex === 1 &&
           this.cur.items.length === 0 &&
           i === 0 &&
           !block.sectionBreak &&
@@ -3373,6 +3454,7 @@ class Engine {
             fontOf(markProps, this.doc.styles.defaultRPr.font ?? "Calibri"),
           ).lineHeight;
           this.y += paraProps.spacingAfter ?? 0; // phase23's 2 x 19.4
+          this.cur.openingReserved = true;
         }
       } else {
         this.placeTable(block);
@@ -3500,6 +3582,8 @@ class Engine {
    * anchor reflow: the float keeps its first-pass position while earlier
    * lines move below it). */
   private consumedAnchors = new WeakSet<Shape>();
+  /** Consumed shapes whose own paragraph is still ahead. */
+  private anchorsAhead = new Set<Shape>();
 
   /** Frame paragraphs already placed by a preceding paragraph's lookahead
    * (page/margin-anchored frames reflow earlier content around them). */
@@ -3915,6 +3999,13 @@ class Engine {
     // turns out to start on another page/column, they are retracted and
     // re-emitted there (see restartOnNextColumn).
     const anchors = this.collectAnchors(para);
+    if (this.anchorsAhead.size > 0) {
+      for (const c of para.children) {
+        for (const r of c.type === "run" ? [c] : c.runs) {
+          for (const rc of r.content) if (rc.kind === "anchor") this.anchorsAhead.delete(rc.shape);
+        }
+      }
+    }
     // A paragraph whose only content is anchored drawings that a preceding
     // paragraph's lookahead already emitted takes NO vertical space (Word:
     // body text resumes exactly one heading height below the displaced
@@ -3963,7 +4054,10 @@ class Engine {
         lookMark.page.items.length = Math.min(lookMark.page.items.length, lookMark.items);
         const lf = this.floats.get(lookMark.page);
         if (lf) lf.length = Math.min(lf.length, lookMark.floats);
-        for (const s of lookMark.shapes) this.consumedAnchors.delete(s);
+        for (const s of lookMark.shapes) {
+          this.consumedAnchors.delete(s);
+          this.anchorsAhead.delete(s);
+        }
         lookMark = null;
       }
       if (!anchorMark) return;
@@ -4208,7 +4302,10 @@ class Engine {
         const tb = hits.filter((s) => !("wrap" in s) || s.wrap !== "square");
         if (tb.length > 0) this.emitAnchors(tb, this.cur, this.fieldCtx(), this.colX, predictedNextTop);
         if (sq.length > 0) this.emitAnchors(sq, this.cur, this.fieldCtx(), this.colX, predictedSquareTop);
-        for (const s of hits) this.consumedAnchors.add(s);
+        for (const s of hits) {
+          this.consumedAnchors.add(s);
+          this.anchorsAhead.add(s);
+        }
         broken = breakNow(paraTopEstimate);
       }
       // Same reflow for a PAGE/MARGIN-anchored framePr paragraph that follows:
@@ -4296,7 +4393,10 @@ class Engine {
           ensureLookMark();
           lookMark!.shapes.push(...farHits);
           this.emitAnchors(farHits, this.cur, this.fieldCtx(), this.colX, paraTopEstimate);
-          for (const s of farHits) this.consumedAnchors.add(s);
+          for (const s of farHits) {
+            this.consumedAnchors.add(s);
+            this.anchorsAhead.add(s);
+          }
           broken = breakNow(paraTopEstimate);
         }
       }
@@ -5779,6 +5879,7 @@ class Engine {
     const left = colX + (props.indentLeft ?? 0) - (props.indentHanging ?? 0);
     const right = colX + colWidth - (props.indentRight ?? 0);
     if (props.shading) {
+      page.underlayCount = (page.underlayCount ?? 0) + 1;
       page.items.unshift({
         kind: "rect",
         x: left,
@@ -5872,6 +5973,7 @@ class Engine {
       bodyTop: 0,
       bandTop: 0,
       softTop: false,
+      openSp: this.sp,
       bodyBottom: Number.POSITIVE_INFINITY,
       colXs: [0],
       colWidths: [width],
@@ -6894,8 +6996,9 @@ class Engine {
     if (pb.right) page.items.push({ kind: "edge", x1: x2, y1, x2, y2, border: pb.right });
   }
 
-  private finalizeHeadersFooters(emitBorders = true): void {
-    const total = this.pages.length;
+  /** `total` is the document's page count: this engine may hold only the pages
+   * it laid again. */
+  private finalizeHeadersFooters(total: number, emitBorders = true): void {
     for (const page of this.pages) {
       if (page.discarded) {
         page.hfStart = 0;
@@ -9437,6 +9540,7 @@ class LayoutWindowController implements LayoutWindow {
         if (!page) throw new Error(`Layout relay did not produce page ${index + 1}`);
         const target = this.pages[index];
         target.items = page.items;
+        target.underlayCount = page.underlayCount;
         target.hfStart = page.hfStart;
         target.footnotes = page.footnotes;
         target.footnoteH = page.footnoteH;
@@ -9487,6 +9591,19 @@ class LayoutWindowController implements LayoutWindow {
 }
 
 // ---------- helpers ----------
+
+/** Where the items a point counted now sit in its page: later underlays went in
+ * front of them, later body items behind. */
+function bodySplit(page: InternalPage, point: IncrPoint): { start: number; end: number } {
+  const start = (page.underlayCount ?? 0) - point.underlayCount;
+  return { start, end: start + point.pageItemCount };
+}
+
+function sameNumbers(a: Map<number, number>, b: Map<number, number>): boolean {
+  if (a.size !== b.size) return false;
+  for (const [id, n] of a) if (b.get(id) !== n) return false;
+  return true;
+}
 
 function collectPageMetadata(
   page: InternalPage,
