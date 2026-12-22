@@ -1,5 +1,6 @@
 import { unzipSync, strFromU8 } from "fflate";
 import { DEFAULT_XML_LIMITS, countElements, parseXml, rejectXmlDeclarations } from "./xml.js";
+import { unsupportedFileMessage } from "./parse/file-type.js";
 
 /** Fixed mtime for every zip entry we write (2020-01-01T00:00:00Z). Without
  * it fflate stamps `new Date()` at 2-second DOS granularity, so two save()
@@ -161,6 +162,8 @@ export class Package {
    * budget, and the entry fails, or comes out cut short (an XML part then
    * fails to parse). */
   constructor(data: Uint8Array) {
+    const unsupported = unsupportedFileMessage(data);
+    if (unsupported) throw new Error(unsupported);
     budgetZip(data);
     let name = "";
     try {

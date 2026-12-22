@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { DocxView, DocxToolbar, type DocxViewApi } from "wordinweb";
+import { DocxView, DocxToolbar, type DocxDocument, type DocxViewApi } from "wordinweb";
 import { IndexedDbBundleStore, type BundleStore, type DocBundle, type StoredDocSummary } from "wordinweb/collab";
 import { FileMenu, fmtSize, savedDocName } from "./file-menu";
 import { MissingFontsBanner } from "./missing-fonts-banner";
@@ -196,13 +196,18 @@ export function LocalEditor({
   const dirtyRef = useRef(false);
   const apiRef = useRef<DocxViewApi | null>(null);
   const markDirty = useCallback(() => { dirtyRef.current = true; }, []);
-  const saveNow = useCallback(async () => {
-    const a = apiRef.current;
-    if (!a || !dirtyRef.current) return;
+  const docRef = useRef<DocxDocument | null>(null);
+  /** An interval save is compressing off the main thread, not yet stored. */
+  const savingRef = useRef(false);
+  /** Raised when an interval save in progress must not reach the slot. */
+  const saveEpochRef = useRef(0);
+  const writeSlot = useCallback(async (getBytes: () => Uint8Array | Promise<Uint8Array>) => {
     dirtyRef.current = false;
+    const epoch = saveEpochRef.current;
     try {
-      // saveFile(): a document with a password stays encrypted in browser storage.
-      await withDeadline(store.put(localBundle(LOCAL_AUTOSAVE_KEY, a.saveFile())));
+      const bytes = await getBytes();
+      if (epoch !== saveEpochRef.current) return;
+      await withDeadline(store.put(localBundle(LOCAL_AUTOSAVE_KEY, bytes)));
       setPersistError(null);
     } catch {
       dirtyRef.current = true;
@@ -210,8 +215,28 @@ export function LocalEditor({
     }
   }, [store]);
   useEffect(() => {
-    const id = setInterval(() => void saveNow(), autosaveMs);
-    const flush = () => void saveNow();
+    const id = setInterval(() => {
+      const doc = docRef.current;
+      if (!doc || !dirtyRef.current || savingRef.current) return;
+      savingRef.current = true;
+      // A document with a password stays encrypted in browser storage.
+      void writeSlot(async () => {
+        try {
+          return doc.password === undefined ? await doc.saveAsync() : doc.saveFile();
+        } finally {
+          savingRef.current = false;
+        }
+      });
+    }, autosaveMs);
+    // The page may not live long enough for an async save, so a flush saves
+    // synchronously, and replaces an interval save that is still compressing.
+    const flush = () => {
+      const a = apiRef.current;
+      if (!a || !(dirtyRef.current || savingRef.current)) return;
+      saveEpochRef.current++;
+      const bytes = a.saveFile();
+      void writeSlot(() => bytes);
+    };
     const onVis = () => { if (document.visibilityState === "hidden") flush(); };
     window.addEventListener("pagehide", flush);
     document.addEventListener("visibilitychange", onVis);
@@ -221,7 +246,7 @@ export function LocalEditor({
       document.removeEventListener("visibilitychange", onVis);
       flush(); // leaving the screen (go-live, unmount) lands the last edits
     };
-  }, [saveNow, autosaveMs]);
+  }, [writeSlot, autosaveMs]);
 
   // Focus the code field when the dialog opens, and let Escape dismiss it —
   // a dialog you cannot leave by keyboard is a dialog that traps people.
@@ -255,6 +280,7 @@ export function LocalEditor({
     void archive
       .then(() => {
         dirtyRef.current = false;
+        saveEpochRef.current++; // an autosave in progress must not refill the slot
         return store.delete(LOCAL_AUTOSAVE_KEY).catch(() => {
           /* slot cleanup only — the archive already holds the document */
         });
@@ -571,7 +597,10 @@ export function LocalEditor({
             // writes it — covers the restored slot, an opened file, and New.
             dirtyRef.current = true;
           }}
-          onLoad={() => setLoading(null)}
+          onLoad={({ document }) => {
+            docRef.current = document;
+            setLoading(null);
+          }}
           onError={() => setLoading(null)}
           onPasswordRequired={() => setLoading(null)}
           onMissingFonts={setMissingFonts}

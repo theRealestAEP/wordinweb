@@ -1,7 +1,7 @@
 import { Package, FIXED_ZIP_MTIME, holdXmlCounts, mainDocumentPart, relativePartPath, resolvePartPath } from "./zip.js";
 import { normalizeStrictPackage } from "./strict.js";
 import { XmlElement, parseXml, serializeXml, child, children, intAttr, onOff, attr, localName, cyrb53 } from "./xml.js";
-import { strFromU8, strToU8, zip, zipSync } from "fflate";
+import { strFromU8, strToU8, zip, zipSync, type Zippable } from "fflate";
 import { pxToTwips, twipsToPx } from "./units.js";
 import { hasPasswordHash, passwordHashAttrs, verifyPasswordHash } from "./protection.js";
 import {
@@ -145,6 +145,16 @@ const BUILTIN_PARA_STYLES: Record<string, string> = (() => {
     </w:style>`,
   };
 })();
+
+/** Store image formats that are already compressed: deflating them again took
+ * most of a save and made the file no smaller. */
+function zipEntries(files: Record<string, Uint8Array>): Zippable {
+  const entries: Zippable = {};
+  for (const [name, bytes] of Object.entries(files)) {
+    entries[name] = /\.(png|jpe?g|gif|webp)$/i.test(name) ? [bytes, { level: 0 }] : bytes;
+  }
+  return entries;
+}
 
 /** The two note parts a document can carry — see notePartsHolding. */
 export type NotePart = "footnotes" | "endnotes";
@@ -2730,7 +2740,7 @@ export class DocxDocument {
   saveAsync(): Promise<Uint8Array> {
     const files = this.saveFiles();
     return new Promise((resolve, reject) => {
-      zip(files, { mtime: FIXED_ZIP_MTIME }, (error, bytes) => {
+      zip(zipEntries(files), { mtime: FIXED_ZIP_MTIME }, (error, bytes) => {
         if (error) reject(error);
         else resolve(bytes);
       });
@@ -2738,7 +2748,7 @@ export class DocxDocument {
   }
 
   private buildPackage(): Uint8Array {
-    return zipSync(this.buildPackageFiles(), { mtime: FIXED_ZIP_MTIME });
+    return zipSync(zipEntries(this.buildPackageFiles()), { mtime: FIXED_ZIP_MTIME });
   }
 
   private buildPackageFiles(): Record<string, Uint8Array> {
@@ -3725,6 +3735,9 @@ export class DocxDocument {
   private findDocumentPart(): string {
     const part = mainDocumentPart(this.pkg.binary("_rels/.rels"));
     if (this.pkg.has(part)) return part;
+    if (this.pkg.text("mimetype")?.startsWith("application/vnd.oasis.opendocument.text")) {
+      throw new Error("This is an OpenDocument (.odt) file. Save it as .docx, then open it again.");
+    }
     throw new Error("Not a WordprocessingML package: no main document part");
   }
 
