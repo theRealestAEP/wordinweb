@@ -149,6 +149,21 @@ describe("notes", () => {
     }
   });
 
+  it("carries a footnote that continues over several pages", () => {
+    const long = `<w:footnotes ${NS}>${[1, 2, 3].map((id) => `<w:footnote w:id="${id}">${prose(`note${id}`, 30)}</w:footnote>`).join("")}</w:footnotes>`;
+    const d = load([1, 2, 3].map((id) => prose(`p${id}`, 30) + ref("footnote", id)).join("") + `<w:sectPr>${GEOMETRY}</w:sectPr>`, {
+      rels: `<Relationship Id="rIdN" Type="${REL}/footnotes" Target="footnotes.xml"/>`,
+      parts: { "word/footnotes.xml": long },
+    });
+    let layout = layoutDocument(d, { measurer });
+    expect(layout._incr).toBeDefined();
+    // Before, on and after the marks; the last note continues past the body.
+    for (const [index, text] of [[10, "x"], [29, LONG], [30, "x"], [31, "x"], [45, LONG], [91, "x"], [92, LONG]] as const) {
+      layout = relay(d, layout, type(d, index, text));
+      expect(layout._incremental).toBe(true);
+    }
+  });
+
   it("lays everything after an edit inside a note", () => {
     const d = doc("footnote");
     const first = layoutDocument(d, { measurer });
@@ -159,6 +174,14 @@ describe("notes", () => {
     invalidateParagraphSignature(note.src!);
     const next = relay(d, first, { dirtyHint: note.src, dirtySource: content.srcT });
     expect(paint(next)).toContain("edited");
+  });
+});
+
+describe("linked text boxes", () => {
+  it("get a full layout, because one box's text can move into another", () => {
+    const box = `<w:p><w:r><w:t>box</w:t></w:r><w:r><w:pict><linkedTxbx id="1" seq="1"/></w:pict></w:r></w:p>`;
+    const doc = load(box + prose("a", 40) + `<w:sectPr>${GEOMETRY}</w:sectPr>`);
+    expect(layoutDocument(doc, { measurer })._incr).toBeUndefined();
   });
 });
 

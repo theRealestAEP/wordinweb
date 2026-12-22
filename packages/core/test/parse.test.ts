@@ -464,6 +464,27 @@ describe("document parsing", () => {
     expect(saved).not.toContain('w:cs="Times New Roman"');
   });
 
+  it("picks the bidi theme font for a language written with underscores or as a language id, and none for x-none", () => {
+    const complexFont = (language: string) => {
+      const doc = DocxDocument.load(
+        makeDocx({
+          "word/document.xml": wrapDocument(`<w:p><w:r><w:rPr><w:rFonts w:cstheme="majorBidi"/><w:rtl/></w:rPr><w:t>text</w:t></w:r></w:p>`),
+          "word/settings.xml": `<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:themeFontLang w:bidi="${language}"/></w:settings>`,
+          "word/theme/theme1.xml": `<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:themeElements><a:fontScheme name="Test">
+  <a:majorFont><a:latin typeface="Cambria"/><a:cs typeface=""/><a:font script="Arab" typeface="Times New Roman"/><a:font script="Hebr" typeface="David"/></a:majorFont>
+</a:fontScheme></a:themeElements></a:theme>`,
+        }),
+      );
+      const paragraph = doc.sections[0].blocks[0];
+      if (paragraph.type !== "paragraph" || paragraph.children[0].type !== "run") throw new Error("expected a run");
+      return doc.effectiveRunProps(paragraph, paragraph.children[0].props).fontComplex;
+    };
+    expect(complexFont("ar_SA")).toBe("Times New Roman");
+    expect(complexFont("040D")).toBe("David");
+    // Word's "no language": the run takes the Latin theme font, as with no w:bidi.
+    expect(complexFont("x-none")).toBe("Cambria");
+  });
+
   it("suppresses generated TOC hyperlink styling and sizes cached tabs from the paragraph mark", () => {
     const doc = DocxDocument.load(
       makeDocx({
@@ -1280,14 +1301,16 @@ describe("phase23 fidelity rules", () => {
     );
     const para = doc.sections[0].blocks[0];
     if (para.type !== "paragraph") throw new Error("expected paragraph");
-    const runs = para.children.filter((c) => c.type === "run");
+    // The result runs are a hyperlink child's, with the field's URL.
+    const link = para.children.find((c) => c.type === "hyperlink");
+    if (!link || link.type !== "hyperlink") throw new Error("expected hyperlink");
+    expect(link.href).toBe("https://example.com/");
+    const runs = para.children.flatMap((c) => (c.type === "run" ? [c] : c.runs));
     // No opaque field content is emitted - the result run itself renders.
-    const fieldContents = runs.flatMap((r) => (r.type === "run" ? r.content : [])).filter((c) => c.kind === "field");
+    const fieldContents = runs.flatMap((r) => r.content).filter((c) => c.kind === "field");
     expect(fieldContents).toEqual([]);
-    const textRun = runs.find(
-      (r) => r.type === "run" && r.content.some((c) => c.kind === "text" && c.text === "Blue upright link"),
-    );
-    if (!textRun || textRun.type !== "run") throw new Error("expected result run");
+    const textRun = link.runs.find((r) => r.content.some((c) => c.kind === "text" && c.text === "Blue upright link"));
+    if (!textRun) throw new Error("expected result run");
     expect(textRun.props.color).toBe("#0000FF");
     expect(textRun.props.italic).toBe(false);
   });

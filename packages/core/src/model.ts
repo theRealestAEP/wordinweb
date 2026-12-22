@@ -41,6 +41,8 @@ export interface Border {
    * sz-4 rule contributes 0.5pt, not the floored 0.5625pt (phase23 p66:
    * 45 rows drift 2.5px down without it). */
   rawWidth?: number;
+  /** w:shadow: a strip outside the right and bottom borders. */
+  shadow?: boolean;
 }
 
 export interface ParagraphBorders {
@@ -140,6 +142,8 @@ export interface RunProps {
   /** Character style id (w:rStyle). */
   styleId?: string;
   lang?: string;
+  /** w:lang w:bidi — the language of the run's complex-script text (Arabic, Hebrew, Indic, Thai, ...). */
+  langBidi?: string;
 }
 
 // ---------- paragraph properties ----------
@@ -319,6 +323,11 @@ export type MathNode = (
       /** m:func function name (cos, log, …): Word kerns a thin space on
        * both sides of the name. */
       fname?: boolean;
+      /** The run's w:rPr color (hex, no #), strike and underline, when set:
+       * a redline marks an equation's runs with them. */
+      color?: string;
+      strike?: boolean;
+      underline?: string;
     }
   | { t: "sup" | "sub"; base: MathNode[]; script: MathNode[] }
   | { t: "frac"; num: MathNode[]; den: MathNode[]; bar?: boolean }
@@ -372,6 +381,9 @@ export interface FieldContent {
   kind: "field";
   /** Raw field instruction, e.g. ` PAGE \\* MERGEFORMAT `. */
   instruction: string;
+  /** Instruction text and nested fields in source order. `instruction` uses
+   * their stored results; layout evaluates these parts to build the code. */
+  instructionParts?: (string | FieldContent)[];
   /** Last cached result text from the file, used for unsupported fields. */
   cachedResult: string;
   /** When this field is a legacy FORMCHECKBOX, the source `w:checkBox` element
@@ -433,6 +445,8 @@ export interface ShapeTextbox {
   pctHeightRel?: "page" | "margin";
   /** Vertical anchoring of the text INSIDE the box (v-text-anchor). */
   textAnchor?: "top" | "middle" | "bottom";
+  /** Text direction: clockwise top-to-bottom or counter-clockwise bottom-to-top. */
+  vert?: "vert" | "vert270";
   /** How body text flows around a DrawingML textbox (wp:wrap*). */
   wrap?: WrapMode;
   /** behindDoc: paint under the body text, never displace it. */
@@ -546,8 +560,8 @@ export interface ShapeArt {
   behind?: boolean;
   /** a:xfrm rotation, degrees clockwise. */
   rotation?: number;
-  /** wp:wrapSquare/.../wrapTopAndBottom on the anchor. Only FRAME stories
-   * (header/footer/cell) act on it - body flow ignores art wrap, as before. */
+  /** wp:wrapSquare/.../wrapTopAndBottom on the anchor (w10:wrap on a VML
+   * group): text wraps around the art as around a text box. */
   wrap?: WrapMode;
   /** wp:anchor dist* in px, used with `wrap`. */
   dist?: { t: number; b: number; l: number; r: number };
@@ -594,6 +608,11 @@ export interface ShapeImage {
 export type Shape = (ShapeLine | ShapeTextbox | ShapeImage | ShapeArt | ShapeWordArt) & {
   /** wp:anchor relativeHeight, used for object stacking order. */
   z?: number;
+  /** Print with markup only: the shape's run is a tracked change, so the
+   * layout frames the shape's box in the author's color, struck through
+   * when the change is a deletion or a move away. The balloon and the
+   * change bar come from the run's changes, at the anchor's line. */
+  revision?: { color: string; struck: boolean };
 };
 
 /**
@@ -839,12 +858,49 @@ export type RunContent =
   | NoteRefContent
   | RubyContent;
 
+/**
+ * A tracked change on a printed markup page, which shows the changes as
+ * Word's "Show Revisions in Balloons" does (see pdf/comments.ts): what it
+ * is, in Word's words, and who made it when. Set only when the document is
+ * parsed for print with author colors.
+ */
+export interface Revision {
+  /** Unique over the document: the element's kind and w:id. */
+  id: string;
+  kind: "ins" | "del" | "moveTo" | "moveFrom" | "format";
+  author: string;
+  /** w:date, verbatim: Word writes local time there (see word-date.ts). */
+  date?: string;
+  /** True UTC time from the w16du:dateUtc attribute, when present. */
+  dateUtc?: string;
+  /** What the balloon says, in Word's words: "Deleted", "Moved down [1]",
+   * "Moved (insertion) [1]", "Deleted row", "Formatted: Font: Bold", ...
+   * An insertion's label ("Inserted") is never printed: an insertion stays
+   * on the line and gets no balloon. */
+  label: string;
+  /** The deleted text the balloon prints after the label ("Deleted: the"),
+   * each piece in its run's formatting. The text is not on the line (see
+   * Run.inBalloon). Set on a deletion, a move's origin and a deleted
+   * paragraph mark. A piece's `props` are its run's direct formatting until
+   * the layout reaches the run and puts in its effective formatting (styles
+   * included). */
+  deleted?: { text: string; props: RunProps; run?: Run }[];
+}
+
 export interface Run {
   type: "run";
   props: RunProps;
   content: RunContent[];
   /** Source w:r element. */
   src?: XmlElement;
+  /** The tracked changes this run is part of, or whose balloon anchors at
+   * it (a paragraph's, row's or table's format change is put on each of its
+   * runs). Print with markup only. */
+  changes?: Revision[];
+  /** Print with markup only: the run is deleted text, which prints in its
+   * change's balloon (Revision.deleted) and not on the line. The layout
+   * keeps an empty item in its place, where the balloon's leader starts. */
+  inBalloon?: true;
   /** Element whose children array contains src (w:p, w:hyperlink, …). */
   srcParent?: XmlElement;
 }
@@ -853,6 +909,8 @@ export interface Hyperlink {
   type: "hyperlink";
   href?: string;
   anchor?: string;
+  /** Complex HYPERLINK whose target contains nested fields. */
+  field?: FieldContent;
   runs: Run[];
 }
 
@@ -876,6 +934,13 @@ export interface Paragraph {
    * as a pilcrow in the revision's colors after the paragraph's content; it is
    * not text, so find, word count and the like never see it. */
   markRevision?: "ins" | "del";
+  /** The mark's pilcrow color when the markup is printed with author colors. */
+  markRevisionColor?: string;
+  /** Print with markup only: the tracked changes anchored at the paragraph
+   * mark, which the layout's mark run carries so they get a balloon and a
+   * change bar — the mark's own insertion or deletion, and the body's final
+   * section change (w:sectPrChange) on the last paragraph. */
+  markChanges?: Revision[];
   /** Source w:p element. */
   src?: XmlElement;
 }
@@ -903,6 +968,12 @@ export interface TableCell {
 }
 
 export interface TableRowProps {
+  /** Empty grid columns before/after the row's cells. */
+  gridBefore?: number;
+  gridAfter?: number;
+  /** Preferred widths in px of the omitted columns (wBefore/wAfter). */
+  widthBefore?: number;
+  widthAfter?: number;
   /** px; undefined = auto */
   height?: number;
   heightRule?: "auto" | "atLeast" | "exact";
@@ -1083,8 +1154,10 @@ export interface DocComment {
   id: string;
   author: string;
   initials?: string;
-  /** ISO timestamp from w:date, verbatim. */
+  /** w:date, verbatim: Word writes local time there (see word-date.ts). */
   date?: string;
+  /** True UTC time from commentsExtensible.xml (w16cex:dateUtc), when present. */
+  dateUtc?: string;
   /** Plain text of the comment body (paragraphs joined with newlines). */
   text: string;
   /** w14:paraId of the comment's last body paragraph (threading key). */
@@ -1095,6 +1168,28 @@ export interface DocComment {
    * extension; ECMA-376 itself has no resolved state). Meaningful on the
    * thread parent; Word grays the whole thread from the parent's flag. */
   resolved?: boolean;
+}
+
+/** A reviewer from word/people.xml (w15:person): the display name, and the
+ * identity the presence provider knows them by (w15:presenceInfo). */
+export interface DocPerson {
+  author: string;
+  providerId?: string;
+  userId?: string;
+}
+
+/** A font file the package embeds (word/fonts/*.odttf), from fontTable.xml:
+ * a w:font's w:embedRegular, w:embedBold, w:embedItalic or w:embedBoldItalic. */
+export interface DocEmbeddedFont {
+  /** The family the document names (w:font w:name). */
+  family: string;
+  bold: boolean;
+  italic: boolean;
+  /** The package part that holds the file. */
+  part: string;
+  /** The w:fontKey GUID the file is obfuscated with (ECMA-376 Part 1
+   * §17.8.1); absent when the file is a plain font. */
+  key?: string;
 }
 
 // ---------- headers / footers ----------

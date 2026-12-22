@@ -9,11 +9,13 @@ import {
   DrawingPath,
   DrawingLine,
   DrawingTextShape,
+  FieldContent,
   Hyperlink,
   ImageContent,
   ParaChild,
   Paragraph,
   ParaProps,
+  Revision,
   Run,
   RunContent,
   RunProps,
@@ -53,6 +55,75 @@ export interface DocParseContext extends ParseContext {
     open: Map<string, Run[]>;
     byName: Map<string, Run[]>;
   };
+  /** Printed markup: the blocks are in a deleted table row, which stays in
+   * its table with its text struck through on the lines, so no deletion in
+   * it goes to a balloon of its own (the row's balloon stands for them). */
+  inDeletedRow?: boolean;
+}
+
+/**
+ * The error for content Word prints that this library does not read. The
+ * document is refused, so the content is never dropped with no report:
+ * PdfRenderError and CompareError give it the code "unsupported_content".
+ */
+export function unsupportedContent(what: string): Error {
+  return new Error(`unsupported content: ${what}`);
+}
+
+/** A w:altChunk: a part in another format (HTML, RTF, text, another
+ * .docx) that Word imports in the chunk's place when it opens the file. */
+export function altChunkError(el: XmlElement, rels: Relationships): Error {
+  const part = rels.get(attr(el, "id") ?? "")?.target;
+  return unsupportedContent(`the document embeds an alternative-format chunk (w:altChunk${part ? `, ${part}` : ""}) that Word imports on open`);
+}
+
+/** A w:altChunk start tag, with any prefix or none. */
+const ALT_CHUNK_TAG = /<(?:[\w.-]+:)?altChunk[\s/>]/;
+
+/**
+ * Refuse a part Word prints when its XML holds a w:altChunk anywhere: in
+ * the body, a table, a content control, a tracked change, either branch of
+ * an mc:AlternateContent, a text box. The part's text is checked before it
+ * is parsed, so no parse path can pass one over. `xml` is a whole part, or
+ * a start tag stream/scan.ts found in a body.
+ */
+export function refuseAltChunk(xml: string, rels: () => Relationships): void {
+  const found = ALT_CHUNK_TAG.exec(xml);
+  if (!found) return;
+  const tag = xml.slice(found.index, xml.indexOf(">", found.index) + 1);
+  const id = /\s(?:[\w.-]+:)?id\s*=\s*(["'])(.*?)\1/.exec(tag)?.[2];
+  throw altChunkError({ name: "w:altChunk", attrs: id === undefined ? {} : { "r:id": id }, children: [], text: "" }, rels());
+}
+
+/** A w:subDoc: a subdocument of a master document, whose content Word
+ * reads from another file. */
+export function subDocError(el: XmlElement, rels: Relationships): Error {
+  const target = rels.get(attr(el, "id") ?? "")?.target;
+  return unsupportedContent(`the document includes a subdocument (w:subDoc${target ? `, ${target}` : ""}) that Word reads from another file`);
+}
+
+/**
+ * The element whose children take `el`'s place, for an element that only
+ * wraps content: a content control's w:sdtContent; a custom XML element,
+ * smart tag, bidirectional embedding (w:dir) or override (w:bdo) itself (its
+ * properties child is ignored like any unknown element); and the branch of
+ * an mc:AlternateContent this parser reads, its first mc:Choice, else its
+ * mc:Fallback. Undefined for any other element.
+ */
+export function wrappedContent(el: XmlElement): XmlElement | undefined {
+  switch (localName(el.name)) {
+    case "sdt":
+      return child(el, "sdtContent");
+    case "customXml":
+    case "smartTag":
+    case "dir":
+    case "bdo":
+      return el;
+    case "AlternateContent":
+      return child(el, "Choice") ?? child(el, "Fallback");
+    default:
+      return undefined;
+  }
 }
 
 /** Parse w:body into sections (the body's trailing sectPr closes the last one). */
@@ -63,7 +134,8 @@ export function parseBody(body: XmlElement, ctx: DocParseContext): Section[] {
   // Block-level SDTs (content controls) may nest arbitrarily deep — a form
   // section wraps a repeating group which wraps each field. Walk into every
   // sdtContent so nested content controls (SharePoint/RFP forms) aren't
-  // dropped; section breaks inside an SDT still close a section.
+  // dropped; section breaks inside an SDT still close a section. A custom
+  // XML element or an mc:AlternateContent is walked into the same way.
   const walk = (children: XmlElement[]): void => {
     for (const el of children) {
       const ln = localName(el.name);
@@ -86,8 +158,8 @@ export function parseBody(body: XmlElement, ctx: DocParseContext): Section[] {
       } else if (ln === "sectPr") {
         sections.push({ props: parseSectionProps(el), blocks });
         blocks = [];
-      } else if (ln === "sdt") {
-        const content = child(el, "sdtContent");
+      } else {
+        const content = wrappedContent(el);
         if (content) walk(content.children);
       }
       // bookmarkStart/End, proofErr, etc. — ignored
@@ -113,7 +185,7 @@ export function parseBody(body: XmlElement, ctx: DocParseContext): Section[] {
  * only a footer, yet Word keeps the previous section's running header on every
  * page (and the earlier section keeps the roman-numeral footer it inherits).
  */
-function inheritHeaderFooterRefs(sections: Section[]): void {
+export function inheritHeaderFooterRefs(sections: Section[]): void {
   for (let i = 1; i < sections.length; i++) {
     const prev = sections[i - 1].props;
     const cur = sections[i].props;
@@ -139,9 +211,8 @@ export function parseBlocks(container: XmlElement, ctx: DocParseContext): Block[
     } else if (ln === "tbl") {
       const t = parseTable(el, ctx);
       if (t.rows.length > 0) blocks.push(t); // all rows revision-deleted
-    }
-    else if (ln === "sdt") {
-      const content = child(el, "sdtContent");
+    } else {
+      const content = wrappedContent(el);
       if (content) blocks.push(...parseBlocks(content, ctx));
     }
   }
@@ -150,19 +221,22 @@ export function parseBlocks(container: XmlElement, ctx: DocParseContext): Block[
 
 // ---------- paragraphs ----------
 
-interface FieldState {
-  /** null when not inside a complex field. */
-  mode: "instr" | "result" | null;
+interface FieldFrame {
+  mode: "instr" | "result";
   instruction: string;
+  instructionParts: (string | FieldContent)[];
   cachedResult: string;
   /** Run that will carry the resulting field content. */
-  carrier: Run | null;
+  carrier: Run;
   /** HYPERLINK (and other verbatim) fields: the result runs render LIVE with
    * their own formatting (rStyle Hyperlink blue, i=0 …) instead of being
    * swallowed into cachedResult and repainted with the CARRIER run's props —
    * phase23 p5's field-hyperlink bullets carry italic on the fldChar runs
    * but paint blue upright in Word. No field content is emitted at end. */
   live?: boolean;
+  /** A live HYPERLINK field's target: its result runs are gathered into
+   * this hyperlink, as a w:hyperlink's runs are. */
+  link?: Hyperlink;
   /** Legacy FORMCHECKBOX: the w:checkBox element from the fldChar begin's
    * w:ffData, carried onto the emitted field content so it becomes a
    * click-to-toggle target. */
@@ -171,6 +245,8 @@ interface FieldState {
    * its `src` so the update pass can find the field's result region again. */
   beginEl?: XmlElement;
 }
+
+type FieldState = FieldFrame[];
 
 export function parseParagraph(p: XmlElement, ctx: DocParseContext): Paragraph {
   const pPr = child(p, "pPr");
@@ -183,12 +259,12 @@ export function parseParagraph(p: XmlElement, ctx: DocParseContext): Paragraph {
   const sectPr = child(pPr, "sectPr");
   if (sectPr) para.sectionBreak = parseSectionProps(sectPr);
 
-  const field: FieldState = { mode: null, instruction: "", cachedResult: "", carrier: null };
+  const field: FieldState = [];
   const bookmarks: string[] = [];
   parseParaChildren(p, ctx, para.children, field, bookmarks);
   if (bookmarks.length > 0) para.bookmarks = bookmarks;
   // Unterminated field (shouldn't happen in valid files): flush as text
-  flushField(field);
+  while (field.length) flushField(field);
   // Word promotes a simple bare run-over-run fraction when it is the
   // paragraph's only visible content. The XML may still use m:oMath rather
   // than m:oMathPara (staging-tblextreme's standalone fraction), but it is
@@ -226,10 +302,190 @@ export function parseParagraph(p: XmlElement, ctx: DocParseContext): Paragraph {
   // is drawn as a pilcrow in the revision's colors (see markRevision).
   if (ctx.revisionView === "markup" && pPr) {
     const markRPr = child(pPr, "rPr");
-    if (markRPr && child(markRPr, "del")) para.markRevision = "del";
-    else if (markRPr && child(markRPr, "ins")) para.markRevision = "ins";
+    const mark = child(markRPr, "del") ?? child(markRPr, "ins");
+    if (mark) {
+      const deleted = localName(mark.name) === "del";
+      para.markRevision = deleted ? "del" : "ins";
+      if (ctx.revisionColor) {
+        const author = revisionAuthor(mark);
+        para.markRevisionColor = ctx.revisionColor(author);
+        const change: Revision = { id: `mark-${para.markRevision}:${attr(mark, "id") ?? ""}`, kind: para.markRevision, author, date: attr(mark, "date"), dateUtc: attr(mark, "dateUtc"), label: deleted ? "Deleted" : "Inserted" };
+        // A deleted mark prints in its balloon as Word's pilcrow ("Deleted: ¶").
+        if (deleted && !ctx.inDeletedRow) change.deleted = [{ text: "¶", props: {} }];
+        para.markChanges = [change];
+      }
+    }
+  }
+  if (ctx.revisionColor && !ctx.inDeletedRow) {
+    const runs = runsOf(para);
+    moveDeletionsToBalloons(runs);
+    const mark = para.markChanges?.[0];
+    if (mark?.deleted) {
+      // A deleted mark right after the same author's deleted text joins its
+      // balloon: "Deleted: the last words¶".
+      const last = runs.at(-1);
+      const before = last?.inBalloon ? last.changes?.find((c) => c.kind === "del") : undefined;
+      if (before?.deleted && before.author === mark.author) {
+        before.deleted.push(...mark.deleted);
+        para.markChanges = [before];
+      }
+      // A paragraph deleted whole, its mark too, closes up as in Word: it
+      // keeps one line of no height, with no number, where its deletions'
+      // leaders start.
+      if (runs.every((run) => run.inBalloon)) {
+        para.props = { ...para.props, spacingBefore: 0, spacingAfter: 0, beforeAutospacing: false, afterAutospacing: false, lineSpacing: { rule: "exact", value: 0.01 }, numbering: null, pageBreakBefore: false, contextualSpacing: false };
+      }
+    }
+  }
+  // Printed markup: a paragraph's format change, and its section's, get a
+  // balloon and a change bar on every line (the change rides on every run).
+  if (ctx.revisionColor && pPr) {
+    const pPrChange = child(pPr, "pPrChange");
+    if (pPrChange) addChange(runsOf(para), formatChange(pPrChange, describeParaChange(parseParaProps(child(pPrChange, "pPr"), ctx), para.props)));
+    const sectPrChange = child(sectPr, "sectPrChange");
+    if (sectPrChange) addChange(runsOf(para), formatChange(sectPrChange, "Section"));
   }
   return para;
+}
+
+/** Word's default color for moved text. */
+const MOVE_COLOR = "#008000";
+
+/**
+ * A move's balloon label in Word's words: "Moved (insertion) [1]" at its
+ * destination; at its origin "Moved down [1]" when the origin comes first,
+ * else "Moved up [1]". The number is the move's, by the name of its move
+ * range (ParseContext.moves). A move outside a named range has no number
+ * and its origin says "Moved".
+ */
+function moveLabel(ctx: DocParseContext, id: string, origin: boolean): string {
+  const moves = ctx.moves;
+  const known = moves?.labels.get(id);
+  if (!moves || known) return known ?? (origin ? "Moved" : "Moved (insertion)");
+  const name = moves.open[origin ? "from" : "to"];
+  let move = name ? moves.byName.get(name) : undefined;
+  if (name && !move) {
+    move = { number: moves.byName.size + 1, down: origin };
+    moves.byName.set(name, move);
+  }
+  const label = !move ? (origin ? "Moved" : "Moved (insertion)") : origin ? `Moved ${move.down ? "down" : "up"} [${move.number}]` : `Moved (insertion) [${move.number}]`;
+  moves.labels.set(id, label);
+  return label;
+}
+
+/** A format change's balloon, from its w:*Change element and Word's words
+ * for what changed ("Formatted" alone when the change is in a property
+ * this model does not keep). */
+export function formatChange(el: XmlElement, what: string): Revision {
+  return { id: `${localName(el.name)}:${attr(el, "id") ?? ""}`, kind: "format", author: revisionAuthor(el), date: attr(el, "date"), dateUtc: attr(el, "dateUtc"), label: what === "Formatted" ? what : `Formatted: ${what}` };
+}
+
+/** A change's author as Word names it: "Unknown" for a change with no
+ * w:author. An empty w:author stays empty, and Word prints no name for it. */
+function revisionAuthor(el: XmlElement): string {
+  return attr(el, "author") ?? "Unknown";
+}
+
+function addChange(runs: Run[], change: Revision): void {
+  for (const run of runs) run.changes = [...(run.changes ?? []), change];
+}
+
+/** Content a balloon can print as text. A deleted run with anything else
+ * (a picture, a shape, an equation, a note reference) stays on the line,
+ * struck through, and its deletion gets no balloon. */
+const BALLOON_CONTENT = new Set(["text", "tab", "ptab", "break", "field"]);
+
+/**
+ * Printed markup, as Word's "Show Revisions in Balloons": a paragraph's
+ * deleted text leaves the line for its deletion's balloon (Run.inBalloon,
+ * Revision.deleted). Deletions next to each other by the same author make
+ * one balloon, as in Word.
+ */
+function moveDeletionsToBalloons(runs: Run[]): void {
+  let open: Revision | undefined;
+  for (const run of runs) {
+    const change = run.changes?.find((c) => c.kind === "del" || c.kind === "moveFrom");
+    if (!change || run.content.length === 0 || !run.content.every((c) => BALLOON_CONTENT.has(c.kind))) {
+      open = undefined;
+      continue;
+    }
+    run.inBalloon = true;
+    if (open && open !== change && open.kind === "del" && change.kind === "del" && open.author === change.author) {
+      run.changes = run.changes?.map((c) => (c === change ? (open as Revision) : c));
+    } else if (open !== change) {
+      open = change;
+      open.deleted ??= [];
+    }
+    for (const content of run.content) {
+      const text = content.kind === "text" ? content.text : content.kind === "field" ? content.cachedResult ?? "" : content.kind === "break" ? "\n" : "\t";
+      open.deleted?.push({ text, props: run.props, run });
+    }
+  }
+}
+
+/** A paragraph's runs, hyperlinks' included. */
+function runsOf(para: Paragraph): Run[] {
+  return para.children.flatMap((c) => (c.type === "run" ? [c] : c.runs));
+}
+
+/** Every run under blocks, nested tables included. */
+function runsOfBlocks(blocks: Block[]): Run[] {
+  return blocks.flatMap((block) => (block.type === "paragraph" ? runsOf(block) : block.rows.flatMap((row) => row.cells.flatMap((cell) => runsOfBlocks(cell.blocks)))));
+}
+
+/**
+ * What a run's format change changed, in the words of Word's balloons
+ * ("Font: Bold, Not Italic, 12 pt"): the properties the run now sets
+ * against the ones its w:rPrChange recorded. "Formatted" when the two read
+ * the same (a change in a property this model does not keep).
+ */
+function describeRunChange(before: RunProps, after: RunProps): string {
+  const parts: string[] = [];
+  const flag = (key: "bold" | "italic" | "strike" | "doubleStrike" | "caps" | "smallCaps", name: string): void => {
+    if (!!before[key] === !!after[key]) return;
+    parts.push(after[key] ? name : `Not ${name}`);
+  };
+  flag("bold", "Bold");
+  flag("italic", "Italic");
+  if (after.font !== before.font && after.font) parts.push(after.font);
+  if (after.size !== before.size && after.size !== undefined) parts.push(`${Math.round(after.size * 0.75 * 2) / 2} pt`);
+  const font = parts.length ? [`Font: ${parts.join(", ")}`] : [];
+  const underlined = (p: RunProps) => !!p.underline && p.underline !== "none";
+  if (underlined(before) !== underlined(after)) font.push(underlined(after) ? "Underline" : "No underline");
+  parts.length = 0;
+  flag("strike", "Strikethrough");
+  flag("doubleStrike", "Double strikethrough");
+  flag("caps", "All caps");
+  flag("smallCaps", "Small caps");
+  font.push(...parts);
+  if ((after.color ?? "") !== (before.color ?? "") && after.color) font.push(`Font color: ${after.color === "auto" ? "Auto" : after.color}`);
+  if ((after.highlight ?? "") !== (before.highlight ?? "")) font.push(after.highlight ? "Highlight" : "Not Highlight");
+  if ((after.verticalAlign ?? "baseline") !== (before.verticalAlign ?? "baseline")) font.push(after.verticalAlign === "superscript" ? "Superscript" : after.verticalAlign === "subscript" ? "Subscript" : "Not Superscript/ Subscript");
+  return font.length ? font.join(", ") : "Formatted";
+}
+
+/** What a paragraph's format change changed, in Word's words ("Centered", "Indent: Left: 0.5\"", "Space Before: 12 pt"). */
+function describeParaChange(before: ParaProps, after: ParaProps): string {
+  const parts: string[] = [];
+  if (after.styleId !== before.styleId && after.styleId) parts.push(after.styleId);
+  if (after.alignment !== before.alignment && after.alignment) parts.push({ left: "Left", center: "Centered", right: "Right", justify: "Justified" }[after.alignment] ?? after.alignment);
+  const inches = (px: number) => `${Math.round((px / 96) * 100) / 100}"`;
+  const indent: string[] = [];
+  if (after.indentLeft !== before.indentLeft && after.indentLeft !== undefined) indent.push(`Left: ${inches(after.indentLeft)}`);
+  if (after.indentRight !== before.indentRight && after.indentRight !== undefined) indent.push(`Right: ${inches(after.indentRight)}`);
+  if (after.indentFirstLine !== before.indentFirstLine && after.indentFirstLine !== undefined) indent.push(`First line: ${inches(after.indentFirstLine)}`);
+  if (after.indentHanging !== before.indentHanging && after.indentHanging !== undefined) indent.push(`Hanging: ${inches(after.indentHanging)}`);
+  if (indent.length) parts.push(`Indent: ${indent.join(", ")}`);
+  const points = (px: number) => `${Math.round(px * 0.75 * 2) / 2} pt`;
+  if (after.spacingBefore !== before.spacingBefore && after.spacingBefore !== undefined) parts.push(`Space Before: ${points(after.spacingBefore)}`);
+  if (after.spacingAfter !== before.spacingAfter && after.spacingAfter !== undefined) parts.push(`Space After: ${points(after.spacingAfter)}`);
+  const ls = after.lineSpacing;
+  if (ls && (ls.rule !== before.lineSpacing?.rule || ls.value !== before.lineSpacing?.value)) {
+    parts.push(
+      `Line spacing: ${ls.rule === "exact" ? `Exactly ${points(ls.value)}` : ls.rule === "atLeast" ? `At least ${points(ls.value)}` : ls.value === 1 ? "single" : ls.value === 1.5 ? "1.5 lines" : ls.value === 2 ? "Double" : `Multiple ${ls.value} li`}`,
+    );
+  }
+  return parts.length ? parts.join(", ") : "Formatted";
 }
 
 /** Any run content that would render (text, image, math, field, break…). */
@@ -344,6 +600,18 @@ function parseOmml(el: XmlElement): ParsedMathNode[] {
     );
     const runs = el.children.flatMap((ch) => (localName(ch.name) === "rPr" ? [] : parseOmml(ch)));
     if (normal) for (const run of runs) if (run.t === "run") run.normal = true;
+    // The run's w:rPr (beside m:rPr): a redline's color, strike and underline.
+    const wRPr = el.children.find((ch) => ch.name === "w:rPr" || (localName(ch.name) === "rPr" && !ch.name.startsWith("m:") && ch.name !== "rPr"));
+    if (wRPr) {
+      const marks: { color?: string; strike?: boolean; underline?: string } = {};
+      const color = attr(child(wRPr, "color"), "val");
+      if (color && color !== "auto") marks.color = color;
+      const strike = child(wRPr, "strike");
+      if (strike) marks.strike = !["0", "false", "off"].includes(attr(strike, "val") ?? "");
+      const u = attr(child(wRPr, "u"), "val");
+      if (u && u !== "none") marks.underline = u;
+      if (Object.keys(marks).length) for (const run of runs) if (run.t === "run") Object.assign(run, marks);
+    }
     return runs;
   }
   if (ln === "br") return [{ t: "break" }];
@@ -519,14 +787,23 @@ function parseParaChildren(
     } else if (ln === "bookmarkEnd") {
       const id = attr(el, "id");
       if (id) ctx.refBookmarks?.open.delete(id);
+    } else if (ctx.moves && (ln === "moveFromRangeStart" || ln === "moveToRangeStart")) {
+      ctx.moves.open[ln === "moveFromRangeStart" ? "from" : "to"] = attr(el, "name");
+    } else if (ctx.moves && (ln === "moveFromRangeEnd" || ln === "moveToRangeEnd")) {
+      ctx.moves.open[ln === "moveFromRangeEnd" ? "from" : "to"] = undefined;
     }
     if (ln === "r") {
       const run = parseRun(el, ctx, field, suppressedObjects);
       if (run) run.srcParent = parent;
       // Keep empty runs that carry an open complex field: the field content
       // is appended to the carrier when fldChar end arrives.
-      if (run && (run.content.length > 0 || field.carrier === run)) {
-        out.push(run);
+      if (run && (run.content.length > 0 || field.some((frame) => frame.carrier === run))) {
+        const current = field.at(-1);
+        const link = current?.mode === "result" ? current.link : undefined;
+        if (link) {
+          if (out[out.length - 1] !== link) out.push(link);
+          link.runs.push(run);
+        } else out.push(run);
         captureRefBookmarkRun(ctx, run);
       }
     } else if (ln === "ins" || ln === "del" || ln === "moveTo" || ln === "moveFrom") {
@@ -542,12 +819,28 @@ function parseParaChildren(
       const inner: ParaChild[] = [];
       parseParaChildren(el, ctx, inner, field, bookmarks);
       if (markup) {
+        // Printed with author colors, a change takes its author's color and
+        // is recorded on its runs; a move is Word's default green, double
+        // underlined at its destination and double struck at its origin.
+        const move = ln === "moveTo" || ln === "moveFrom";
+        const author = revisionAuthor(el);
+        const color = ctx.revisionColor ? (move ? MOVE_COLOR : ctx.revisionColor(author)) : isInsert ? "#188038" : "#D93025";
+        const double = move && !!ctx.revisionColor;
+        const id = `${ln}:${attr(el, "id") ?? ""}`;
+        const change: Revision | undefined = ctx.revisionColor
+          ? { id, kind: ln, author, date: attr(el, "date"), dateUtc: attr(el, "dateUtc"), label: move ? moveLabel(ctx, id, !isInsert) : isInsert ? "Inserted" : "Deleted" }
+          : undefined;
         const style = (r: Run) => {
           r.props = {
             ...r.props,
-            color: isInsert ? "#188038" : "#D93025",
-            ...(isInsert ? { underline: "single" } : { strike: true }),
+            color,
+            ...(isInsert ? { underline: double ? "double" : "single" } : double ? { doubleStrike: true } : { strike: true }),
           };
+          if (change) {
+            r.changes = [...(r.changes ?? []), change];
+            // A floating picture, shape or text box in the run is marked on the page too.
+            for (const content of r.content) if (content.kind === "anchor") content.shape.revision = { color, struck: !isInsert };
+          }
         };
         for (const c of inner) {
           if (c.type === "run") style(c);
@@ -607,7 +900,7 @@ function parseParaChildren(
     } else if (ln === "fldSimple") {
       const instruction = attr(el, "instr") ?? "";
       const inner: ParaChild[] = [];
-      const innerField: FieldState = { mode: null, instruction: "", cachedResult: "", carrier: null };
+      const innerField: FieldState = [];
       // The field's cached-result runs must not leak into open `_Ref`
       // bookmark captures — the synthesized field run below represents the
       // whole fldSimple (otherwise a caption's "Basas " + SEQ bookmark
@@ -635,10 +928,15 @@ function parseParaChildren(
         props,
         content: [{ kind: "field", instruction, cachedResult: cached, src: el }],
       };
-      out.push(fieldRun);
+      const link = hyperlinkTarget(instruction);
+      out.push(link ? { type: "hyperlink", ...link, runs: [fieldRun] } : fieldRun);
       captureRefBookmarkRun(ctx, fieldRun);
-    } else if (ln === "smartTag" || ln === "sdt") {
-      const content = ln === "sdt" ? child(el, "sdtContent") : el;
+    } else if (ln === "subDoc") {
+      throw subDocError(el, ctx.rels);
+    } else if (wrappedContent(el)) {
+      // A content control, smart tag, custom XML element, w:dir or w:bdo
+      // (its direction is not applied), or an mc:AlternateContent's branch.
+      const content = wrappedContent(el);
       // Modern checkbox content control: the checked state lives in
       // sdtPr/w14:checkbox and the displayed glyph is a plain w:t inside
       // sdtContent. Tag that glyph's text content with the w14:checkbox element
@@ -661,6 +959,33 @@ function parseParaChildren(
   }
 }
 
+/**
+ * Where a HYPERLINK field points: its URL (the first argument) and the
+ * bookmark its \l switch names; undefined for any other field. The \o
+ * (screen tip) and \t (target frame) switches take an argument of their
+ * own, which is no URL.
+ */
+export function hyperlinkTarget(instruction: string): { href?: string; anchor?: string } | undefined {
+  const match = /^\s*HYPERLINK\b([\s\S]*)$/i.exec(instruction);
+  if (!match) return undefined;
+  const unquote = (token: string): string => (token.startsWith('"') ? token.slice(1, token.length > 1 && token.endsWith('"') ? -1 : undefined) : token);
+  const tokens = match[1].match(/"[^"]*"?|\S+/g) ?? [];
+  let href: string | undefined;
+  let anchor: string | undefined;
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    if (token.startsWith("\\")) {
+      const letter = token.slice(1).toLowerCase();
+      if (letter === "l" && i + 1 < tokens.length) anchor = unquote(tokens[++i]);
+      else if (letter === "o" || letter === "t") i++;
+      continue;
+    }
+    href ??= unquote(token);
+  }
+  if (href === undefined && anchor === undefined) return undefined;
+  return { ...(href !== undefined ? { href } : {}), ...(anchor !== undefined ? { anchor } : {}) };
+}
+
 /** Append a parsed run to every open `_Ref` bookmark range (REF re-render). */
 function captureRefBookmarkRun(ctx: DocParseContext, run: Run): void {
   const open = ctx.refBookmarks?.open;
@@ -668,23 +993,30 @@ function captureRefBookmarkRun(ctx: DocParseContext, run: Run): void {
   for (const runs of open.values()) runs.push(run);
 }
 
-function flushField(field: FieldState): void {
-  if (field.mode !== null && field.carrier && !field.live) {
-    field.carrier.content.push({
-      kind: "field",
-      instruction: field.instruction,
-      cachedResult: field.cachedResult,
-      ...(field.checkbox ? { checkbox: field.checkbox } : {}),
-      ...(field.beginEl ? { src: field.beginEl } : {}),
-    });
+function flushField(stack: FieldState): void {
+  const field = stack.pop();
+  if (!field) return;
+  const nested = field.instructionParts.some((part) => typeof part !== "string");
+  const content: FieldContent = {
+    kind: "field",
+    instruction: field.instruction,
+    cachedResult: field.cachedResult,
+    ...(nested ? { instructionParts: field.instructionParts } : {}),
+    ...(field.checkbox ? { checkbox: field.checkbox } : {}),
+    ...(field.beginEl ? { src: field.beginEl } : {}),
+  };
+  const parent = stack.at(-1);
+  if (parent?.mode === "instr") {
+    parent.instruction += content.cachedResult;
+    parent.instructionParts.push(content);
+  } else if (parent?.mode === "result" && !parent.live) {
+    parent.cachedResult += content.cachedResult;
+  } else if (!field.live || nested) {
+    // Live results keep their own runs; this field only evaluates the code.
+    if (field.live) content.cachedResult = "";
+    if (field.link && nested) field.link.field = content;
+    field.carrier.content.push(content);
   }
-  field.mode = null;
-  field.instruction = "";
-  field.cachedResult = "";
-  field.carrier = null;
-  field.live = false;
-  field.checkbox = undefined;
-  field.beginEl = undefined;
 }
 
 /**
@@ -750,7 +1082,7 @@ function decodeSymbolText(text: string, font?: string): string {
 function parseRun(
   r: XmlElement,
   ctx: DocParseContext,
-  field: FieldState,
+  stack: FieldState,
   suppressedObjects: ReadonlySet<XmlElement>,
 ): Run | null {
   const run: Run = {
@@ -759,6 +1091,9 @@ function parseRun(
     content: [],
     src: r,
   };
+  // Printed markup: the run's format change gets a balloon and a change bar.
+  const rPrChange = ctx.revisionColor ? child(child(r, "rPr"), "rPrChange") : undefined;
+  if (rPrChange) run.changes = [formatChange(rPrChange, describeRunChange(parseRunProps(child(rPrChange, "rPr"), ctx), run.props))];
 
   // A w:sym glyph is set in the font the SYM declares, not the run's rFonts,
   // and that font's metrics govern the line: us-courts-answer's Symbol-font
@@ -771,6 +1106,7 @@ function parseRun(
   let nonSymText = false;
 
   for (const el of r.children) {
+    const field = stack.at(-1);
     const ln = localName(el.name);
     switch (ln) {
       case "t": {
@@ -784,8 +1120,8 @@ function parseRun(
         // (wild2-sci-ieee-2col's footnote regression when the two were
         // conflated).
         const text = decodeSymbolText(el.text, run.props.font).replace(/­/g, "‑");
-        if (field.mode === "result" && !field.live) field.cachedResult += text;
-        else if (field.mode !== "instr") {
+        if (field?.mode === "result" && !field.live) field.cachedResult += text;
+        else if (field?.mode !== "instr") {
           run.content.push({ kind: "text", text, srcT: el });
           if (text.length) nonSymText = true;
         }
@@ -797,15 +1133,32 @@ function parseRun(
         break;
       }
       case "instrText":
-        if (field.mode === "instr") field.instruction += el.text;
+        if (field?.mode === "instr") {
+          field.instruction += el.text;
+          field.instructionParts.push(el.text);
+        }
         break;
       case "fldChar": {
         const type = attr(el, "fldCharType");
         if (type === "begin") {
-          flushField(field);
-          field.mode = "instr";
-          field.carrier = run;
-          field.beginEl = el;
+          // A field in a top-level cached result starts a visible segment.
+          // Finish the outer field so recomputing it preserves the nested
+          // field and following text. Instruction operands and SET stay nested.
+          if (
+            stack.length === 1 && field?.mode === "result" && !field.live &&
+            !/^\s*SET\b/i.test(field.instruction)
+          ) {
+            flushField(stack);
+          }
+          const frame: FieldFrame = {
+            mode: "instr",
+            instruction: "",
+            instructionParts: [],
+            cachedResult: "",
+            carrier: run,
+            beginEl: el,
+          };
+          stack.push(frame);
           // Legacy form fields carry their display in the fldChar begin's
           // w:ffData, not a separate/result run. FORMCHECKBOX: a ballot box
           // (U+2610) or ballot-box-with-X (U+2612) from w:checkBox/w:checked.
@@ -814,14 +1167,14 @@ function parseRun(
           const checkBox = child(ffData, "checkBox");
           const ddList = child(ffData, "ddList");
           if (checkBox) {
-            field.cachedResult = onOff(child(checkBox, "checked")) ? "☒" : "☐";
-            field.checkbox = checkBox;
+            frame.cachedResult = onOff(child(checkBox, "checked")) ? "☒" : "☐";
+            frame.checkbox = checkBox;
           } else if (ddList) {
             const entries = children(ddList, "listEntry");
             const sel = intAttr(child(ddList, "result"), "val") ?? 0;
-            field.cachedResult = attr(entries[sel], "val") ?? "";
+            frame.cachedResult = attr(entries[sel], "val") ?? "";
           }
-        } else if (type === "separate") {
+        } else if (type === "separate" && field) {
           field.mode = "result";
           // HYPERLINK, TOC, BIBLIOGRAPHY and INDEX results are verbatim
           // styled content: let the result runs render themselves (their own
@@ -832,27 +1185,15 @@ function parseRun(
           // would collapse one paragraph per entry into a single inline
           // string. (\b keeps INDEX from matching an XE mark, which has no
           // separate and never reaches here anyway.)
-          field.live = /^\s*(HYPERLINK|TOC|BIBLIOGRAPHY|INDEX)\b/i.test(field.instruction);
+          const visible = stack.slice(0, -1).every((parent) => parent.mode === "result" && parent.live);
+          field.live = visible && /^\s*(HYPERLINK|TOC|BIBLIOGRAPHY|INDEX)\b/i.test(field.instruction);
+          const target = field.live ? hyperlinkTarget(field.instruction) : undefined;
+          if (target) field.link = { type: "hyperlink", ...target, runs: [] };
         } else if (type === "end") {
-          if (!field.live) {
-            const carrier = field.carrier ?? run;
-            const content: RunContent = {
-              kind: "field",
-              instruction: field.instruction,
-              cachedResult: field.cachedResult,
-              ...(field.checkbox ? { checkbox: field.checkbox } : {}),
-              ...(field.beginEl ? { src: field.beginEl } : {}),
-            };
-            if (carrier === run) run.content.push(content);
-            else carrier.content.push(content);
-          }
-          field.mode = null;
-          field.instruction = "";
-          field.cachedResult = "";
-          field.carrier = null;
-          field.live = false;
-          field.checkbox = undefined;
-          field.beginEl = undefined;
+          if (field) flushField(stack);
+          // Live fields can end in a later paragraph. Keep its field marker
+          // so ensureCaretAnchor preserves that paragraph's XML.
+          else run.content.push({ kind: "field", instruction: "", cachedResult: "" });
         }
         break;
       }
@@ -894,11 +1235,19 @@ function parseRun(
         // A complex field can store an old picture in its instruction region
         // before fldChar separate. Word hides that copy and displays only the
         // field result after the separator.
-        if (field.mode !== "instr") run.content.push(...parseVmlPict(el, ctx));
+        if (field?.mode !== "instr") run.content.push(...parseVmlPict(el, ctx));
         break;
-      case "object":
-        if (!suppressedObjects.has(el)) run.content.push(...parseVmlPict(el, ctx));
+      case "object": {
+        if (suppressedObjects.has(el)) break;
+        // An object Word 2010 and later writes draws as a w:drawing, not VML.
+        const drawing = child(el, "drawing");
+        const img = drawing ? parseDrawing(drawing, ctx) : null;
+        if (img) {
+          tagDrawingSource(img, drawing!);
+          run.content.push(img);
+        } else run.content.push(...parseVmlPict(el, ctx));
         break;
+      }
       case "AlternateContent": {
         // Prefer the DrawingML choice when it's a plain picture. For choices
         // we can't render (wpg groups etc.), producers ship a Fallback that
@@ -918,7 +1267,13 @@ function parseRun(
             run.content.push(fbImg);
           } else {
             const pictEl = fallback ? child(fallback, "pict") : undefined;
+            const branch = choice ?? fallback;
             if (pictEl) run.content.push(...parseVmlPict(pictEl, ctx));
+            else if (branch) {
+              // Run content in the branch (text, a symbol) is read as the run's own.
+              const inner = parseRun({ ...r, children: [...children(r, "rPr"), ...branch.children] }, ctx, stack, suppressedObjects);
+              if (inner) run.content.push(...inner.content);
+            }
           }
         }
         break;
@@ -977,14 +1332,17 @@ function parseRun(
         });
         break;
       case "ruby": {
-        const rtEl = child(el, "rt");
-        const baseEl = child(el, "rubyBase");
-        const rtRun = rtEl ? child(rtEl, "r") : undefined;
-        const baseRun = baseEl ? child(baseEl, "r") : undefined;
-        if (!rtRun || !baseRun) break;
-        const fresh = (): FieldState => ({ mode: null, instruction: "", cachedResult: "", carrier: null });
-        const base = parseRun(baseRun, ctx, fresh(), suppressedObjects);
-        const rt = parseRun(rtRun, ctx, fresh(), suppressedObjects);
+        // The guide text and the base text: each part's runs as one run, in
+        // its first run's formatting.
+        const fresh = (): FieldState => [];
+        const joined = (part: XmlElement | undefined): Run | null => {
+          const runs = part ? children(part, "r").map((r) => parseRun(r, ctx, fresh(), suppressedObjects)) : [];
+          if (!runs[0]) return null;
+          for (const more of runs.slice(1)) if (more) runs[0].content.push(...more.content);
+          return runs[0];
+        };
+        const base = joined(child(el, "rubyBase"));
+        const rt = joined(child(el, "rt"));
         if (!base || !rt) break;
         const rubyPr = child(el, "rubyPr");
         const alignRaw = rubyPr ? attr(child(rubyPr, "rubyAlign"), "val") : undefined;
@@ -1209,6 +1567,10 @@ function parseDrawing(
         textboxChainId = attr(linkedEl, "id");
         textboxChainSeq = intAttr(linkedEl, "seq") ?? 1;
         if (!textboxEl) textboxEl = el;
+        // Like a text box with content, it adds no path of its own: its fill
+        // and outline are the text box's, so a lone continuation box still
+        // takes the text box path below.
+        return;
       }
       if (txbxEl && findDescendant(txbxEl, "txbxContent")) {
         if (!textboxEl) textboxEl = el;
@@ -1436,9 +1798,13 @@ function parseDrawing(
 
   // DrawingML text box (wps:txbx): a floating shape with fill/stroke, text
   // content, wrap mode and (optionally) rotation - the modern equivalent of a
-  // VML v:shape text box. Groups with SEVERAL text boxes fall through to the
-  // composite-art paths below, which keep every box in place.
-  if (anchor && textboxEl && texts.length <= 1) {
+  // VML v:shape text box. This path draws the text box alone, at the full
+  // drawing extent. A group with SEVERAL text boxes, or with a picture, line
+  // or painted shape beside its text box (a Word 97 figure: picture plus
+  // caption box), falls through to the composite-art paths below, which keep
+  // every child in place.
+  const textboxOnly = texts.length <= 1 && images.length === 0 && lines.length === 0 && paths.length === 0;
+  if (anchor && textboxEl && textboxOnly) {
     const relOf = (el: XmlElement | undefined): AnchorRel => {
       const v = el ? attr(el, "relativeFrom") : undefined;
       return v === "page" ? "page"
@@ -1497,6 +1863,7 @@ function parseDrawing(
       return v !== undefined ? emuToPx(v) : dflt;
     };
     const anchorAttr = bodyPr ? attr(bodyPr, "anchor") : undefined;
+    const vert = attr(bodyPr, "vert");
     // a:prstTxWarp — a WordArt preset text warp (arch/wave/chevron/circle):
     // bend the shape's text onto the preset envelope instead of flowing it.
     // "textNoShape" is the identity (no warp) and is treated as absent.
@@ -1570,11 +1937,16 @@ function parseDrawing(
         vRel: relOf(posV),
         hAlign: alignOf(posH),
         vAlign: vAlignOf(posV),
-        blocks: txbxContent ? parseBlocks(txbxContent, ctx) : [],
+        // Word uses the blank paragraph's mark size (GovDocs 092399).
+        // Reuse the walk's blocks so its caret anchor keeps that formatting.
+        blocks: texts[0]?.blocks ?? [],
         ...(textboxChainId !== undefined ? { chainId: textboxChainId, chainSeq: textboxChainSeq ?? 0 } : {}),
         ...(fill ? { fill } : {}),
         ...(strokeColor ? { stroke: { color: strokeColor, weight: Math.max(emuToPx(intAttr(lnEl, "w") ?? 0), 0.75) } } : {}),
         textAnchor: anchorAttr === "ctr" ? "middle" : anchorAttr === "b" ? "bottom" : anchorAttr === "t" ? "top" : undefined,
+        vert: vert === "vert270" ? "vert270"
+          : vert === "vert" || vert === "eaVert" || vert === "wordArtVert" || vert === "wordArtVertRtl" || vert === "mongolianVert"
+            ? "vert" : undefined,
         insets: {
           l: insetOf("lIns", 9.6) + gL,
           t: insetOf("tIns", 4.8) + gT,
@@ -1607,9 +1979,8 @@ function parseDrawing(
   // callout boxes in the wild-gatech thesis). Word reserves the extent's
   // vertical space in the flow; rendering it off-page (the VML fallback path)
   // loses that space and collapses front-matter pages.
-  if (!anchor && textboxEl && texts.length <= 1) {
+  if (!anchor && textboxEl && textboxOnly) {
     const spPr = child(textboxEl, "spPr");
-    const txbxContent = findDescendant(child(textboxEl, "txbx")!, "txbxContent");
     const lnEl = child(spPr, "ln");
     const strokeColor = lnEl && !child(lnEl, "noFill") ? fillColorOf(lnEl) : undefined;
     const fill = fillColorOf(spPr) ?? styleFillOf(textboxEl);
@@ -1626,7 +1997,7 @@ function parseDrawing(
       lines: [],
       images: [],
       textbox: {
-        blocks: txbxContent ? parseBlocks(txbxContent, ctx) : [],
+        blocks: texts[0]?.blocks ?? [],
         ...(fill ? { fill } : {}),
         ...(strokeColor
           ? { stroke: { color: strokeColor, weight: Math.max(emuToPx(intAttr(lnEl, "w") ?? 0), 0.75) } }
@@ -1637,15 +2008,22 @@ function parseDrawing(
     };
   }
 
-  // Anchored template art (multi-shape groups, freeform paths): absolute
-  // placement via the anchor, no text-flow participation.
+  // Anchored template art (multi-shape groups, freeform paths): placed via
+  // the anchor; text wraps around it per the anchor's wrap mode.
   if (anchor && (paths.length > 0 || lines.length > 0 || images.length > 1 || texts.length > 0)) {
     const docPr = child(anchor, "docPr");
     const docPrName = attr(docPr, "name") ?? "";
     const ink = attr(docPr, "descr") === "WordInWeb ink" || /^Ink(?:\s|$)/i.test(docPrName);
+    // character/line resolve against the anchor run's pen position and line,
+    // as for a text box (a Word 97 figure group in a SHAPE field).
     const rel = (el: XmlElement | undefined): AnchorRel => {
       const v = el ? attr(el, "relativeFrom") : undefined;
-      return v === "page" ? "page" : v === "margin" ? "margin" : v === "column" ? "column" : "text";
+      return v === "page" ? "page"
+        : v === "margin" ? "margin"
+        : v === "column" ? "column"
+        : v === "character" ? "char"
+        : v === "line" ? "line"
+        : "text";
     };
     // positionH/V may appear twice (mc:Choice with wp14 percent offsets +
     // mc:Fallback with a plain posOffset) - merge across all copies.
@@ -1694,9 +2072,9 @@ function parseDrawing(
         vRel: rel(posV),
         hAlign,
         vAlign,
-        // Wrap mode + distances, acted on only inside frame stories
-        // (probe-headeranchor2: a wrapTopAndBottom bar in a header sets the
-        // body top to its bottom edge; body flow ignores art wrap as before).
+        // Wrap mode + distances: text wraps around the art as around a text
+        // box (probe-headeranchor2: a wrapTopAndBottom bar in a header sets
+        // the body top to its bottom edge).
         wrap: child(anchor, "wrapNone")
           ? "none"
           : child(anchor, "wrapTopAndBottom")
@@ -2215,6 +2593,10 @@ export function parseVmlPict(pict: XmlElement, ctx: DocParseContext): RunContent
   const walk = (el: XmlElement) => {
     const ln = localName(el.name);
     if (ln === "shapetype") return; // template definition, not an instance
+    if (ln === "group") {
+      out.push(parseVmlGroup(el, ctx));
+      return;
+    }
     if (ln === "line") {
       const style = parseVmlStyle(el.attrs["style"]);
       const from = (el.attrs["from"] ?? "0,0").split(",");
@@ -2379,7 +2761,9 @@ export function parseVmlPict(pict: XmlElement, ctx: DocParseContext): RunContent
         const ta = style.get("v-text-anchor");
         const rotation = parseFloat(style.get("rotation") ?? "0") || 0;
         const zIndex = parseFloat(style.get("z-index") ?? "0") || 0;
-        const vmlInsets = parseVmlInset(findDescendant(el, "textbox")?.attrs["inset"]);
+        const textbox = findDescendant(el, "textbox");
+        const vmlInsets = parseVmlInset(textbox?.attrs["inset"]);
+        const textboxStyle = parseVmlStyle(textbox?.attrs["style"]);
         out.push({
           kind: "anchor",
           shape: {
@@ -2402,6 +2786,9 @@ export function parseVmlPict(pict: XmlElement, ctx: DocParseContext): RunContent
             pctWidthRel: relOf(style.get("mso-width-relative")),
             pctHeightRel: relOf(style.get("mso-height-relative")),
             textAnchor: ta === "middle" ? "middle" : ta === "bottom" ? "bottom" : undefined,
+            vert: textboxStyle.get("layout-flow") === "vertical"
+              ? textboxStyle.get("mso-layout-flow-alt") === "bottom-to-top" ? "vert270" : "vert"
+              : undefined,
             ...(rotation ? { rotation } : {}),
             z: zIndex,
             ...(zIndex < 0 ? { behind: true } : {}),
@@ -2448,20 +2835,148 @@ export function parseVmlPict(pict: XmlElement, ctx: DocParseContext): RunContent
   return out;
 }
 
+/**
+ * A VML v:group (a Word 97 figure: picture plus caption text box). The
+ * children's left/top/width/height are in the group's coordinate space
+ * (coordorigin, coordsize), which maps onto the group's box; a nested group
+ * maps its own space onto its box the same way. Pictures, text boxes and
+ * lines paint in place as one drawing: anchored when the group is
+ * position:absolute, inline otherwise.
+ */
+function parseVmlGroup(group: XmlElement, ctx: DocParseContext): AnchorContent | DrawingContent {
+  const images: DrawingImage[] = [];
+  const lines: DrawingLine[] = [];
+  const texts: DrawingTextShape[] = [];
+  // VML vectors separate their two numbers with a comma or with spaces.
+  const pair = (raw: string | undefined, dflt: number): [number, number] => {
+    const [a, b] = (raw ?? "").trim().split(/\s*,\s*|\s+/).map((v) => parseFloat(v));
+    return [Number.isFinite(a) ? a : dflt, Number.isFinite(b) ? b : dflt];
+  };
+  // (bx, by, bw, bh): the group's box in px, relative to the outer group.
+  const walk = (g: XmlElement, bx: number, by: number, bw: number, bh: number): void => {
+    const [ox, oy] = pair(attr(g, "coordorigin"), 0);
+    const [cw, ch] = pair(attr(g, "coordsize"), 1000);
+    const kx = cw ? bw / cw : 1;
+    const ky = ch ? bh / ch : 1;
+    const toX = (v: number): number => bx + (v - ox) * kx;
+    const toY = (v: number): number => by + (v - oy) * ky;
+    for (const el of g.children) {
+      const ln = localName(el.name);
+      if (ln === "shapetype") continue; // template definition, not an instance
+      const style = parseVmlStyle(el.attrs["style"]);
+      const num = (key: string): number => parseFloat(style.get(key) ?? "0") || 0;
+      const x = toX(num("left"));
+      const y = toY(num("top"));
+      const width = num("width") * kx;
+      const height = num("height") * ky;
+      if (ln === "group") {
+        walk(el, x, y, width, height);
+        continue;
+      }
+      if (ln === "line") {
+        const [x1, y1] = pair(el.attrs["from"], 0);
+        const [x2, y2] = pair(el.attrs["to"], 0);
+        const dashRaw = findDescendant(el, "stroke")?.attrs["dashstyle"]?.toLowerCase() ?? "";
+        lines.push({
+          x1: toX(x1),
+          y1: toY(y1),
+          x2: toX(x2),
+          y2: toY(y2),
+          color: el.attrs["strokecolor"] ?? "#000000",
+          weight: vmlLength(el.attrs["strokeweight"]) || 1,
+          style: dashRaw.includes("dot") ? "dotted" : dashRaw && dashRaw !== "solid" ? "dashed" : "single",
+        });
+        continue;
+      }
+      // v:image names its picture itself; a picture shape holds v:imagedata.
+      const imageEl = ln === "image" ? el : findDescendant(el, "imagedata");
+      const rid = imageEl ? attr(imageEl, "id") : undefined;
+      const rel = rid ? ctx.rels.get(rid) : undefined;
+      if (rel && !rel.external) {
+        images.push({ part: rel.target, x, y, width, height });
+        continue;
+      }
+      // A text box, or a plain shape with a fill or outline, paints as a box
+      // (as a standalone absolute shape does in parseVmlPict).
+      const txbx = findDescendant(el, "txbxContent");
+      const fillRaw = el.attrs["fillcolor"];
+      const fill = el.attrs["filled"] === "f" ? undefined : fillRaw ? fillRaw.split(" ")[0] : undefined;
+      const strokeColor = el.attrs["strokecolor"];
+      const stroked = el.attrs["stroked"] !== "f" && strokeColor !== undefined;
+      if (txbx || fill || stroked) {
+        const ta = style.get("v-text-anchor");
+        texts.push({
+          x,
+          y,
+          width,
+          height,
+          blocks: txbx ? parseBlocks(txbx, ctx) : [],
+          ...(fill ? { fill } : {}),
+          ...(stroked ? { stroke: { color: strokeColor.split(" ")[0], weight: vmlLength(el.attrs["strokeweight"]) || 1 } } : {}),
+          insets: parseVmlInset(findDescendant(el, "textbox")?.attrs["inset"]) ?? { l: 9.6, t: 4.8, r: 9.6, b: 4.8 },
+          ...(ta === "middle" || ta === "bottom" ? { textAnchor: ta } : {}),
+        });
+      }
+    }
+  };
+  const style = parseVmlStyle(group.attrs["style"]);
+  const width = vmlLength(style.get("width"));
+  const height = vmlLength(style.get("height"));
+  walk(group, 0, 0, width, height);
+  if (style.get("position") !== "absolute") {
+    return { kind: "drawing", width, height, lines, images, ...(texts.length ? { texts } : {}) };
+  }
+  // The group's own w10:wrap (a child shape can carry one too).
+  const wrapType = attr(group.children.find((c) => localName(c.name) === "wrap"), "type");
+  const hAlignRaw = style.get("mso-position-horizontal");
+  const vAlignRaw = style.get("mso-position-vertical");
+  const zIndex = parseFloat(style.get("z-index") ?? "0") || 0;
+  return {
+    kind: "anchor",
+    shape: {
+      type: "art",
+      x: vmlLength(style.get("margin-left")),
+      y: vmlLength(style.get("margin-top")),
+      width,
+      height,
+      hRel: anchorRel(style.get("mso-position-horizontal-relative")),
+      vRel: anchorRel(style.get("mso-position-vertical-relative")),
+      hAlign: hAlignRaw === "center" ? "center" : hAlignRaw === "right" ? "right" : hAlignRaw === "left" ? "left" : undefined,
+      vAlign: vAlignRaw === "center" ? "center" : vAlignRaw === "bottom" ? "bottom" : vAlignRaw === "top" ? "top" : undefined,
+      // No w10:wrap: the group floats in front of the text.
+      wrap: wrapType === "topAndBottom" ? "topAndBottom" : wrapType && wrapType !== "none" ? "square" : "none",
+      dist: {
+        t: vmlLength(style.get("mso-wrap-distance-top")),
+        b: vmlLength(style.get("mso-wrap-distance-bottom")),
+        l: vmlLength(style.get("mso-wrap-distance-left")),
+        r: vmlLength(style.get("mso-wrap-distance-right")),
+      },
+      ...(zIndex < 0 ? { behind: true } : {}),
+      // The selection target, as for a standalone VML text box or picture.
+      srcDrawing: group,
+      lines,
+      images,
+      paths: [],
+      ...(texts.length ? { texts } : {}),
+    },
+  };
+}
+
 // ---------- tables ----------
 
 /** Table rows in document order, descending through w:sdt content controls.
  * A repeating-section control (w15:repeatingSection) wraps its data rows in an
  * outer w:sdt, and each row in its own w15:repeatingSectionItem w:sdt, so the
  * w:tr elements are grandchildren of the table rather than direct children. */
-function collectTableRows(el: XmlElement): XmlElement[] {
+/** The `name` children of `el` (w:tr in a table, w:tc in a row), found
+ * through any content control or custom XML element around them. */
+function collectWrapped(el: XmlElement, name: string): XmlElement[] {
   const out: XmlElement[] = [];
   for (const c of el.children) {
-    const ln = localName(c.name);
-    if (ln === "tr") out.push(c);
-    else if (ln === "sdt") {
-      const content = child(c, "sdtContent");
-      if (content) out.push(...collectTableRows(content));
+    if (localName(c.name) === name) out.push(c);
+    else {
+      const content = wrappedContent(c);
+      if (content) out.push(...collectWrapped(content, name));
     }
   }
   return out;
@@ -2573,12 +3088,47 @@ export function parseTable(tbl: XmlElement, ctx: DocParseContext): Table {
   }
 
   const rows: TableRow[] = [];
-  for (const tr of collectTableRows(tbl)) {
+  for (const tr of collectWrapped(tbl, "tr")) {
     // Final revision view: a row whose trPr carries w:del is a tracked row
     // deletion — Word removes it entirely (real.docx: a fully-deleted caption
     // table otherwise leaves a 200px border/grip skeleton with no text).
     if (ctx.revisionView !== "markup" && child(child(tr, "trPr"), "del")) continue;
-    rows.push(parseRow(tr, ctx));
+    // A deleted row stays in its table, its text on its lines, struck
+    // through: its paragraphs keep their deleted text (inDeletedRow).
+    const rowDeleted = !!ctx.revisionColor && !!child(child(tr, "trPr"), "del");
+    const row = parseRow(tr, rowDeleted ? { ...ctx, inDeletedRow: true } : ctx);
+    rows.push(row);
+    if (!ctx.revisionColor) continue;
+    // Printed markup: a tracked row insertion or deletion marks the row's
+    // text in its author's color and gets a balloon; a row's or cell's
+    // format change a balloon and change bars.
+    const trPr = child(tr, "trPr");
+    const rowChange = child(trPr, "ins") ?? child(trPr, "del");
+    if (rowChange) {
+      const inserted = localName(rowChange.name) === "ins";
+      const author = revisionAuthor(rowChange);
+      const change: Revision = { id: `row-${localName(rowChange.name)}:${attr(rowChange, "id") ?? ""}`, kind: inserted ? "ins" : "del", author, date: attr(rowChange, "date"), dateUtc: attr(rowChange, "dateUtc"), label: inserted ? "Inserted row" : "Deleted row" };
+      const color = ctx.revisionColor(author);
+      for (const run of runsOfBlocks(row.cells.flatMap((cell) => cell.blocks))) {
+        run.props = { ...run.props, color, ...(inserted ? { underline: "single" } : { strike: true }) };
+        // The row's balloon stands for the cells' content, which Word
+        // writes as inserted or deleted with the row. A deleted row stays
+        // in the table, its text on its lines, struck through.
+        run.changes = [...(run.changes ?? []).filter((c) => c.kind !== change.kind), change];
+      }
+    }
+    const trPrChange = child(trPr, "trPrChange");
+    if (trPrChange) addChange(runsOfBlocks(row.cells.flatMap((cell) => cell.blocks)), formatChange(trPrChange, "Row"));
+    collectWrapped(tr, "tc").forEach((tc, i) => {
+      const tcPrChange = child(child(tc, "tcPr"), "tcPrChange");
+      if (tcPrChange && row.cells[i]) addChange(runsOfBlocks(row.cells[i].blocks), formatChange(tcPrChange, "Cell"));
+    });
+  }
+  // Printed markup: the table's own format change (its properties or its grid) on its first paragraph.
+  if (ctx.revisionColor) {
+    const tblChange = child(child(tbl, "tblPr"), "tblPrChange") ?? child(child(tbl, "tblGrid"), "tblGridChange");
+    const first = rows[0]?.cells[0]?.blocks.find((block) => block.type === "paragraph");
+    if (tblChange && first?.type === "paragraph") addChange(runsOf(first), formatChange(tblChange, "Table"));
   }
 
   // Tag each cell's own paragraphs with this table's style so its pPr layers
@@ -2588,12 +3138,12 @@ export function parseTable(tbl: XmlElement, ctx: DocParseContext): Table {
   // deeper in) — leave them to their own table.
   if (props.styleId) {
     const nRows = rows.length;
-    const nCols =
-      grid.length ||
-      rows.reduce((m, r) => Math.max(m, r.cells.reduce((a, c) => a + c.props.gridSpan, 0)), 0);
+    const nCols = Math.max(grid.length, ...rows.map((r) =>
+      (r.props.gridBefore ?? 0) + r.cells.reduce((a, c) => a + c.props.gridSpan, 0) + (r.props.gridAfter ?? 0),
+    ));
     for (let rowIdx = 0; rowIdx < rows.length; rowIdx++) {
       const row = rows[rowIdx];
-      let colStart = 0;
+      let colStart = row.props.gridBefore ?? 0;
       for (const cell of row.cells) {
         const colSpan = cell.props.gridSpan;
         for (const block of cell.blocks) {
@@ -2633,6 +3183,15 @@ function parseRow(tr: XmlElement, ctx: DocParseContext): TableRow {
   const trPr = child(tr, "trPr");
   const props: TableRowProps = {};
   if (trPr) {
+    props.gridBefore = intAttr(child(trPr, "gridBefore"), "val");
+    props.gridAfter = intAttr(child(trPr, "gridAfter"), "val");
+    for (const [name, key] of [["wBefore", "widthBefore"], ["wAfter", "widthAfter"]] as const) {
+      const width = child(trPr, name);
+      if (width && (attr(width, "type") ?? "dxa") === "dxa") {
+        const value = intAttr(width, "w");
+        if (value !== undefined) props[key] = twipsToPx(value);
+      }
+    }
     const height = child(trPr, "trHeight");
     if (height) {
       const val = intAttr(height, "val");
@@ -2647,7 +3206,7 @@ function parseRow(tr: XmlElement, ctx: DocParseContext): TableRow {
     props.tblHeader = onOff(child(trPr, "tblHeader"));
   }
   const cells: TableCell[] = [];
-  for (const tc of children(tr, "tc")) {
+  for (const tc of collectWrapped(tr, "tc")) {
     cells.push(parseCell(tc, ctx));
   }
   return { props, cells };

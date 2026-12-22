@@ -3,10 +3,11 @@ import { layoutDocument } from "../layout/engine.js";
 import { paintsSettled, printStylesheet, pruneBlankSpans, renderToDom } from "./dom.js";
 
 /**
- * Lay out and render a whole .docx into `container` for a headless browser
- * to print. Resolves once the pages are final: fonts loaded, every image
- * converted and decoded. Print with the CSS page size to get one PDF page
- * per document page.
+ * Lay out and render a whole .docx into `container` for the browser to
+ * print (the web app's window.print path). Resolves once the pages are
+ * final: fonts loaded, every image converted and decoded. Print with the
+ * CSS page size to get one PDF page per document page. A PDF without a
+ * browser comes from pdf/render.ts instead.
  */
 export async function renderForPrint(bytes: Uint8Array, container: HTMLElement): Promise<{ pageCount: number }> {
   await document.fonts.ready;

@@ -408,6 +408,38 @@ describe("compareDocuments — content controls and simple fields in removed par
   });
 });
 
+describe("compareDocuments — equations", () => {
+  // parity-math2: a paragraph holding an equation is struck and reinserted
+  // whole, and the equation itself was left outside the w:del, so accept-all
+  // showed it twice.
+  const M = 'xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"';
+  const math = (text: string): string => `<m:oMath ${M}><m:r><m:t>${text}</m:t></m:r></m:oMath>`;
+  const inline = (word: string, eq: string): string =>
+    `<w:p><w:r><w:t xml:space="preserve">Let ${word} be </w:t></w:r>${math(eq)}<w:r><w:t>.</w:t></w:r></w:p>`;
+  const display = (eq: string): string => `<w:p><m:oMathPara ${M}>${math(eq)}</m:oMathPara></w:p>`;
+  it("round-trips a word changed beside an inline equation", () => {
+    const { merged } = roundTrip(inline("x", "x+1"), inline("y", "x+1"));
+    // The struck equation keeps its m:t; only w:t becomes w:delText.
+    expect(serializeXml(merged.docRoot)).not.toContain("m:delText");
+  });
+  it("retypes a struck equation's own w:r text as deleted text", () => {
+    // An equation may hold plain w:r runs (EG_PContentMath); a w:t left in a
+    // w:del is invalid, while the m:t beside it stays.
+    const withRun = (word: string): string =>
+      `<w:p><w:r><w:t xml:space="preserve">Let ${word} be </w:t></w:r><m:oMath ${M}><m:r><m:t>x</m:t></m:r><w:r><w:t>where</w:t></w:r></m:oMath></w:p>`;
+    const { merged } = roundTrip(withRun("x"), withRun("y"));
+    const xml = serializeXml(merged.docRoot);
+    expect(xml).toContain("<w:delText>where</w:delText>");
+    expect(xml).not.toContain("m:delText");
+  });
+  it("round-trips a number changed inside an equation", () => {
+    roundTrip(inline("x", "x+1"), inline("x", "x+2"));
+  });
+  it("round-trips a display equation removed and one added", () => {
+    roundTrip(para("Before.") + display("a=b") + para("After."), para("Before.") + para("After.") + display("c=d"));
+  });
+});
+
 describe("compareDocuments — a word split across runs", () => {
   it("round-trips an edit beside a split word", () => {
     roundTrip(
@@ -550,6 +582,185 @@ describe("compareDocuments — headers, footers and notes", () => {
     rejectAllRevisions(rejected);
     expect(collectRevisions(DocxDocument.load(rejected.save()))).toHaveLength(0);
   });
+
+  // FAILURE MODE: a header or footer only one side referenced was skipped,
+  // and a removed header's content vanished from the result with no change
+  // reported.
+  describe("a header or footer the last section has on one side alone", () => {
+    /** A document whose last section references one part per entry: "header:first" -> its text. */
+    const withParts = (parts: Record<string, string>, sectPr = "") => {
+      const names = Object.keys(parts);
+      return DocxDocument.load(
+        makeDocx({
+          "word/document.xml":
+            `<w:document ${W_NS} ${R}><w:body><w:p><w:r><w:t xml:space="preserve">Body text.</w:t></w:r></w:p><w:sectPr>` +
+            names.map((name, i) => `<w:${name.split(":")[0]}Reference w:type="${name.split(":")[1]}" r:id="rId${i + 1}"/>`).join("") +
+            `${sectPr}</w:sectPr></w:body></w:document>`,
+          "word/_rels/document.xml.rels":
+            `<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
+            names.map((name, i) => `<Relationship Id="rId${i + 1}" Type="${REL}/${name.split(":")[0]}" Target="${name.split(":")[0]}${i + 1}.xml"/>`).join("") +
+            `</Relationships>`,
+          ...Object.fromEntries(
+            names.map((name, i) => [
+              `word/${name.split(":")[0]}${i + 1}.xml`,
+              `<w:${name.startsWith("header") ? "hdr" : "ftr"} ${W_NS}><w:p><w:r><w:t xml:space="preserve">${parts[name]}</w:t></w:r></w:p><w:p><w:r><w:t>Line two.</w:t></w:r></w:p></w:${name.startsWith("header") ? "hdr" : "ftr"}>`,
+            ]),
+          ),
+        }),
+      );
+    };
+    /** The text of each header and footer part the last section references, by reference. */
+    const texts = (doc: DocxDocument): Record<string, string> => {
+      const d = DocxDocument.load(doc.save());
+      const out: Record<string, string> = {};
+      for (const m of (d.pkg.text("word/document.xml") ?? "").matchAll(/<w:(header|footer)Reference [^>]*w:type="(\w+)"[^>]*r:id="(\w+)"/g)) {
+        const target = d.documentRels.get(m[3])?.target ?? "";
+        out[`${m[1]}:${m[2]}`] = [...(d.pkg.text(target) ?? "").matchAll(/<w:t[^>]*>([^<]*)/g)].map((x) => x[1]).join(" ");
+      }
+      return out;
+    };
+    const compare = (original: DocxDocument, revised: DocxDocument) => {
+      const notes: CompareNote[] = [];
+      const merged = compareDocuments(original, revised, { author: AUTHOR, date: DATE, onNote: (n) => notes.push(n) });
+      const counts = (kind: string) => collectRevisions(merged).filter((r) => r.kind === kind).length;
+      const accepted = DocxDocument.load(merged.save());
+      acceptAllRevisions(accepted);
+      const rejected = DocxDocument.load(merged.save());
+      rejectAllRevisions(rejected);
+      return { notes: notes.filter((n) => n.code === "header-footer-reference").map((n) => n.detail), counts, accepted, rejected };
+    };
+
+    it("strikes a removed header's content, and accept-all leaves the header empty", () => {
+      const original = withParts({ "header:default": "BEFOREHEADER" });
+      const { notes, counts, accepted, rejected } = compare(original, withParts({}));
+      expect([counts("deletion"), counts("insertion")]).toEqual([2, 0]);
+      expect(notes).toEqual(["the last section's header was removed; its reference is not a revision, so accept-all leaves the header empty"]);
+      expect(texts(rejected)).toEqual(texts(original));
+      expect(texts(accepted)).toEqual({ "header:default": "" });
+    });
+
+    it("inserts an added header's content, and reject-all leaves the header empty", () => {
+      const revised = withParts({ "header:default": "AFTERHEADER" });
+      const { notes, counts, accepted, rejected } = compare(withParts({}), revised);
+      expect([counts("deletion"), counts("insertion")]).toEqual([0, 2]);
+      expect(notes).toEqual(["the last section's header was added; its reference is not a revision, so reject-all leaves the header empty"]);
+      expect(texts(accepted)).toEqual(texts(revised));
+      expect(texts(rejected)).toEqual({ "header:default": "" });
+    });
+
+    it("inserts an added first-page header beside the header both sides share", () => {
+      const original = withParts({ "header:default": "Shared header" });
+      const revised = withParts({ "header:default": "Shared header", "header:first": "FIRSTPAGE" }, "<w:titlePg/>");
+      const { notes, counts, accepted, rejected } = compare(original, revised);
+      expect([counts("deletion"), counts("insertion")]).toEqual([0, 2]);
+      expect(notes).toEqual(["the last section's first-page header was added; its reference is not a revision, so reject-all leaves the header empty"]);
+      expect(texts(accepted)).toEqual(texts(revised));
+      expect(texts(rejected)).toEqual({ ...texts(original), "header:first": "" });
+    });
+
+    it("strikes a removed footer's content", () => {
+      const original = withParts({ "header:default": "Shared header", "footer:default": "BEFOREFOOTER" });
+      const revised = withParts({ "header:default": "Shared header" });
+      const { notes, counts, accepted, rejected } = compare(original, revised);
+      expect([counts("deletion"), counts("insertion")]).toEqual([2, 0]);
+      expect(notes).toEqual(["the last section's footer was removed; its reference is not a revision, so accept-all leaves the footer empty"]);
+      expect(texts(rejected)).toEqual(texts(original));
+      expect(texts(accepted)).toEqual({ ...texts(revised), "footer:default": "" });
+    });
+
+    // FAILURE MODE: a revised last section that reuses an earlier section's
+    // header (A/B became A/A) compared with zero changes, and header B vanished.
+    describe("two sections, the last one's header reused from the first", () => {
+      /** Two sections over the header `parts`: the first section references
+       * part `first`, the last part `last` (none of its own when null, so it
+       * shows the first's). */
+      const twoSections = (parts: string[], first: number, last: number | null) =>
+        DocxDocument.load(
+          makeDocx({
+            "word/document.xml":
+              `<w:document ${W_NS} ${R}><w:body>` +
+              `<w:p><w:pPr><w:sectPr><w:headerReference w:type="default" r:id="rId${first + 1}"/></w:sectPr></w:pPr><w:r><w:t>Section one.</w:t></w:r></w:p>` +
+              `<w:p><w:r><w:t>Section two.</w:t></w:r></w:p>` +
+              `<w:sectPr>${last === null ? "" : `<w:headerReference w:type="default" r:id="rId${last + 1}"/>`}</w:sectPr></w:body></w:document>`,
+            "word/_rels/document.xml.rels":
+              `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
+              parts.map((_, i) => `<Relationship Id="rId${i + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header${i + 1}.xml"/>`).join("") +
+              `</Relationships>`,
+            ...Object.fromEntries(parts.map((text, i) => [`word/header${i + 1}.xml`, `<w:hdr ${W_NS}><w:p><w:r><w:t xml:space="preserve">${text}</w:t></w:r></w:p></w:hdr>`])),
+          }),
+        );
+      /** The header text each section shows, in order: its own, else the previous section's. */
+      const sectionHeaders = (doc: DocxDocument): string[] => {
+        const d = DocxDocument.load(doc.save());
+        const xml = d.pkg.text("word/document.xml") ?? "";
+        let shown = "";
+        return [...xml.matchAll(/<w:sectPr>([\s\S]*?)<\/w:sectPr>/g)].map((m) => {
+          const ref = /<w:headerReference [^>]*r:id="(\w+)"/.exec(m[1]);
+          if (ref) {
+            const target = d.documentRels.get(ref[1])?.target ?? "";
+            shown = [...(d.pkg.text(target) ?? "").matchAll(/<w:t[^>]*>([^<]*)/g)].map((x) => x[1]).join("").replace(/\s+/g, " ").trim();
+          }
+          return shown;
+        });
+      };
+
+      it("tracks the last section's header change as a revision of a part of its own", () => {
+        const { notes, counts, accepted, rejected } = compare(twoSections(["HEADER A", "HEADER B"], 0, 1), twoSections(["HEADER A"], 0, 0));
+        expect([counts("deletion"), counts("insertion")]).toEqual([1, 1]);
+        expect(notes).toEqual([]);
+        expect(sectionHeaders(accepted)).toEqual(["HEADER A", "HEADER A"]);
+        expect(sectionHeaders(rejected)).toEqual(["HEADER A", "HEADER B"]);
+      });
+
+      it("tracks the reverse change, from a shared header to one of its own", () => {
+        const { counts, accepted, rejected } = compare(twoSections(["HEADER A"], 0, 0), twoSections(["HEADER A", "HEADER B"], 0, 1));
+        expect([counts("deletion"), counts("insertion")]).toEqual([1, 1]);
+        expect(sectionHeaders(accepted)).toEqual(["HEADER A", "HEADER B"]);
+        expect(sectionHeaders(rejected)).toEqual(["HEADER A", "HEADER A"]);
+      });
+
+      it("reports nothing when both sections share the same header on both sides", () => {
+        const { counts } = compare(twoSections(["HEADER A"], 0, 0), twoSections(["HEADER A"], 0, 0));
+        expect([counts("deletion"), counts("insertion")]).toEqual([0, 0]);
+      });
+
+      it("tracks a last section linked to the previous one (its own header reference gone)", () => {
+        const { counts, accepted, rejected } = compare(twoSections(["HEADER A", "HEADER B"], 0, 1), twoSections(["HEADER A"], 0, null));
+        expect([counts("deletion"), counts("insertion")]).toEqual([1, 1]);
+        expect(sectionHeaders(accepted)).toEqual(["HEADER A", "HEADER A"]);
+        expect(sectionHeaders(rejected)).toEqual(["HEADER A", "HEADER B"]);
+      });
+
+      it("tracks two sections' headers swapped, in the last section's part", () => {
+        const { counts, accepted, rejected } = compare(twoSections(["HEADER A", "HEADER B"], 0, 1), twoSections(["HEADER A", "HEADER B"], 1, 0));
+        expect([counts("deletion"), counts("insertion")]).toEqual([2, 2]);
+        expect(sectionHeaders(accepted)).toEqual(["HEADER B", "HEADER A"]);
+        expect(sectionHeaders(rejected)).toEqual(["HEADER A", "HEADER B"]);
+      });
+
+      it("keeps a part's original content when its new content is another part's", () => {
+        // The first section's header became the last's text: a text change
+        // in its own part, paired by section, however alike the parts are.
+        const { counts, accepted, rejected } = compare(twoSections(["HEADER A", "HEADER B"], 0, 1), twoSections(["HEADER B", "HEADER B"], 0, 1));
+        expect([counts("deletion"), counts("insertion")]).toEqual([1, 1]);
+        expect(sectionHeaders(accepted)).toEqual(["HEADER B", "HEADER B"]);
+        expect(sectionHeaders(rejected)).toEqual(["HEADER A", "HEADER B"]);
+      });
+    });
+
+    it("notes a settings change no revision can carry", () => {
+      const settings = (on: boolean) => `<w:settings ${W_NS}>${on ? "<w:evenAndOddHeaders/>" : ""}</w:settings>`;
+      const build = (on: boolean) => DocxDocument.load(makeDocx({ "word/document.xml": wrapDocument(para("Body text.")), "word/settings.xml": settings(on) }));
+      const notes: CompareNote[] = [];
+      compareDocuments(build(false), build(true), { author: AUTHOR, date: DATE, onNote: (n) => notes.push(n) });
+      expect(notes.filter((n) => n.code === "settings").map((n) => n.detail)).toEqual([
+        "the settings' w:evenAndOddHeaders was turned on (even pages show the even-page header and footer); no revision carries a setting, so reject-all keeps it on",
+      ]);
+      const none: CompareNote[] = [];
+      compareDocuments(build(true), build(true), { author: AUTHOR, date: DATE, onNote: (n) => none.push(n) });
+      expect(none.filter((n) => n.code === "settings")).toEqual([]);
+    });
+  });
 });
 
 describe("compareDocuments — content controls and table rows", () => {
@@ -676,6 +887,77 @@ describe("compareDocuments — section breaks and notes when blocks move", () =>
     for (const id of ids) expect(notes).toContain(`<w:footnote w:id="${id}">`);
   });
 
+  it("gives a deleted reference the original's note and an inserted one the revised's, not an edit between them", () => {
+    // Note 1 goes with its reference and note 3 arrives with a new one, while
+    // note 2 stays: the leftovers paired by position as "note 1 edited into
+    // note 3", and the struck reference got a copy of that edit.
+    const notesPart = (notes: Record<number, string>): string =>
+      `<w:footnotes ${W_NS}><w:footnote w:type="separator" w:id="-1"><w:p><w:r><w:separator/></w:r></w:p></w:footnote>` +
+      Object.entries(notes).map(([n, t]) => `<w:footnote w:id="${n}"><w:p><w:r><w:t xml:space="preserve">${t}</w:t></w:r></w:p></w:footnote>`).join("") +
+      `</w:footnotes>`;
+    const ref = (n: number) => `<w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:footnoteReference w:id="${n}"/></w:r>`;
+    const run = (t: string) => `<w:r><w:t xml:space="preserve">${t}</w:t></w:r>`;
+    const withNotes = (paragraph: string, notes: Record<number, string>) =>
+      DocxDocument.load(
+        makeDocx({
+          "word/document.xml": `<w:document ${W_NS} ${R}><w:body><w:p>${paragraph}</w:p><w:sectPr/></w:body></w:document>`,
+          "word/_rels/document.xml.rels": RELS,
+          "word/footnotes.xml": notesPart(notes),
+          ...Object.fromEntries([1, 2, 3].map((n) => [`word/header${n}.xml`, `<w:hdr ${W_NS}><w:p><w:r><w:t>Header ${n}</w:t></w:r></w:p></w:hdr>`])),
+        }),
+      );
+    const original = withNotes(run("Alpha") + ref(1) + run(" beta") + ref(2) + run(" gamma."), { 1: "Note one, deleted", 2: "Note two, kept" });
+    const revised = withNotes(run("Alpha beta") + ref(1) + run(" gamma") + ref(2) + run("."), { 1: "Note two, kept", 2: "Note three, inserted" });
+    const notes: CompareNote[] = [];
+    const merged = compareDocuments(original, revised, { author: AUTHOR, date: DATE, onNote: (n) => notes.push(n) });
+    expect(notes.filter((n) => n.code === "untracked-block")).toEqual([]);
+    const counts = collectRevisions(merged).reduce((out, r) => ({ ...out, [r.kind]: (out[r.kind] ?? 0) + 1 }), {} as Record<string, number>);
+    expect(counts).toEqual({ insertion: 2, deletion: 2 });
+    const notesByReference = (d: DocxDocument) => {
+      const texts = new Map(
+        [...(d.pkg.text("word/footnotes.xml") ?? "").matchAll(/<w:footnote w:id="(\d+)">([\s\S]*?)<\/w:footnote>/g)].map((m) => [m[1], [...m[2].matchAll(/<w:t[^>]*>([^<]*)/g)].map((t) => t[1]).join("")]),
+      );
+      return [...(d.pkg.text("word/document.xml") ?? "").matchAll(/<w:footnoteReference w:id="(\d+)"/g)].map((m) => texts.get(m[1]));
+    };
+    expect(notesByReference(review(merged, rejectAllRevisions))).toEqual(["Note one, deleted", "Note two, kept"]);
+    expect(notesByReference(review(merged, acceptAllRevisions))).toEqual(["Note two, kept", "Note three, inserted"]);
+  });
+
+  it("gives a deleted row's note reference the original's note, in a nested table too", () => {
+    // The row was cloned without adopting its references: the struck
+    // reference kept the original's id, which named another note in the result.
+    const notesPart = (notes: Record<number, string>): string =>
+      `<w:footnotes ${W_NS}><w:footnote w:type="separator" w:id="-1"><w:p><w:r><w:separator/></w:r></w:p></w:footnote>` +
+      Object.entries(notes).map(([n, t]) => `<w:footnote w:id="${n}"><w:p><w:r><w:t xml:space="preserve">${t}</w:t></w:r></w:p></w:footnote>`).join("") +
+      `</w:footnotes>`;
+    const ref = (n: number) => `<w:r><w:footnoteReference w:id="${n}"/></w:r>`;
+    const row = (text: string, note: number) => `<w:tr><w:tc><w:tcPr/><w:p><w:r><w:t xml:space="preserve">${text}</w:t></w:r>${ref(note)}</w:p></w:tc></w:tr>`;
+    const tbl = (rows: string) => `<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid>${rows}</w:tbl>`;
+    const nested = (rows: string) => tbl(`<w:tr><w:tc><w:tcPr/>${tbl(rows)}${para("after")}</w:tc></w:tr>`);
+    const withNotes = (body: string, notes: Record<number, string>) =>
+      DocxDocument.load(
+        makeDocx({
+          "word/document.xml": `<w:document ${W_NS} ${R}><w:body>${body}<w:sectPr/></w:body></w:document>`,
+          "word/_rels/document.xml.rels": RELS,
+          "word/footnotes.xml": notesPart(notes),
+          ...Object.fromEntries([1, 2, 3].map((n) => [`word/header${n}.xml`, `<w:hdr ${W_NS}><w:p><w:r><w:t>Header ${n}</w:t></w:r></w:p></w:hdr>`])),
+        }),
+      );
+    const notesByReference = (d: DocxDocument) => {
+      const texts = new Map(
+        [...(d.pkg.text("word/footnotes.xml") ?? "").matchAll(/<w:footnote w:id="(\d+)">([\s\S]*?)<\/w:footnote>/g)].map((m) => [m[1], [...m[2].matchAll(/<w:t[^>]*>([^<]*)/g)].map((t) => t[1]).join("")]),
+      );
+      return [...(d.pkg.text("word/document.xml") ?? "").matchAll(/<w:footnoteReference w:id="(\d+)"/g)].map((m) => texts.get(m[1]));
+    };
+    for (const wrap of [(rows: string) => tbl(rows), nested]) {
+      const original = withNotes(wrap(row("Row one", 1) + row("Row two", 2)), { 1: "Note one", 2: "Note two" });
+      const revised = withNotes(wrap(row("Row two", 1)), { 1: "Note two" });
+      const merged = compareDocuments(original, revised, { author: AUTHOR, date: DATE });
+      expect(notesByReference(review(merged, rejectAllRevisions))).toEqual(["Note one", "Note two"]);
+      expect(notesByReference(review(merged, acceptAllRevisions))).toEqual(["Note two"]);
+    }
+  });
+
   it("keeps each note attached to its reference when notes swap", () => {
     // The paragraphs stay and their notes swap. The body matched references
     // by position while notes paired in order: reject-all kept a reference
@@ -697,6 +979,159 @@ describe("compareDocuments — section breaks and notes when blocks move", () =>
   });
 });
 
+describe("compareDocuments — comments on changed words", () => {
+  const REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+  const rels = `<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${REL}/comments" Target="comments.xml"/></Relationships>`;
+  const comment = (id: number, text: string): string => `<w:comment w:id="${id}" w:author="Ann" w:date="2026-01-01T00:00:00Z" w:initials="A"><w:p><w:r><w:t>${text}</w:t></w:r></w:p></w:comment>`;
+  const marked = (id: number, text: string): string => `<w:commentRangeStart w:id="${id}"/><w:r><w:t xml:space="preserve">${text}</w:t></w:r><w:commentRangeEnd w:id="${id}"/><w:r><w:commentReference w:id="${id}"/></w:r>`;
+  const run = (text: string): string => `<w:r><w:t xml:space="preserve">${text}</w:t></w:r>`;
+  const withComment = (body: string, comments: string) =>
+    DocxDocument.load(makeDocx({ "word/document.xml": wrapDocument(`<w:p>${body}</w:p>`), "word/_rels/document.xml.rels": rels, "word/comments.xml": `<w:comments ${W_NS}>${comments}</w:comments>` }));
+  const bodyOf = (d: DocxDocument): string => (DocxDocument.load(d.save()).pkg.text("word/document.xml") ?? "").match(/<w:body>([\s\S]*)<\/w:body>/)?.[1] ?? "";
+
+  it("carries the original's comment onto the struck words when the revised comment differs", () => {
+    const original = withComment(run("Kept, then ") + marked(1, "old words") + run(" and the end."), comment(1, "The original's comment"));
+    const revised = withComment(run("Kept, then ") + marked(1, "new words") + run(" and the end."), comment(1, "The revised's comment"));
+    const merged = compareDocuments(original, revised, { author: AUTHOR, date: DATE });
+    // The original's comment is copied under a fresh id; its markers are struck where the original had them, with a struck reference.
+    expect(bodyOf(merged)).toMatch(/<w:del [^>]*><w:commentRangeStart w:id="2"\/><w:r><w:delText xml:space="preserve">old<\/w:delText><\/w:r><\/w:del>/);
+    expect(bodyOf(merged)).toMatch(/words<\/w:t><\/w:r><w:del [^>]*><w:commentRangeEnd w:id="2"\/><w:r><w:commentReference w:id="2"\/><\/w:r><\/w:del>/);
+    expect(DocxDocument.load(merged.save()).pkg.text("word/comments.xml")).toContain('<w:comment w:id="2" w:author="Ann" w:date="2026-01-01T00:00:00Z" w:initials="A"><w:p><w:r><w:t>The original\'s comment</w:t>');
+    const accepted = DocxDocument.load(merged.save());
+    acceptAllRevisions(accepted);
+    expect(canonicalBody(accepted)).toBe(canonicalBody(revised));
+    // Reject-all gives the words back with the original's comment on them.
+    const rejected = DocxDocument.load(merged.save());
+    rejectAllRevisions(rejected);
+    expect(covers(bodyOf(rejected), "2")).toBe("old words");
+    expect(bodyOf(rejected)).toContain('<w:commentRangeEnd w:id="2"/><w:r><w:commentReference w:id="2"/></w:r>');
+    expect([...bodyOf(rejected).matchAll(/<w:t[^>]*>([^<]*)/g)].map((m) => m[1]).join("")).toBe("Kept, then old words and the end.");
+  });
+
+  /** The text a comment's range covers in a body. */
+  const covers = (xml: string, id: string): string => {
+    const s = xml.indexOf(`<w:commentRangeStart w:id="${id}"/>`);
+    const e = xml.indexOf(`<w:commentRangeEnd w:id="${id}"/>`);
+    return s === -1 || e === -1 ? "(no range)" : [...xml.slice(s, e).matchAll(/<w:(?:t|delText)[^>]*>([^<]*)/g)].map((m) => m[1]).join("");
+  };
+
+  it("closes the original's range where the original closed it, not after the paragraph's last struck word", () => {
+    const original = withComment(run("Keep ") + marked(1, "old word") + run(" stays gone"), comment(1, "orig"));
+    const revised = withComment(run("Keep ") + marked(1, "new word") + run(" stays"), comment(1, "changed"));
+    const merged = compareDocuments(original, revised, { author: AUTHOR, date: DATE });
+    const rejected = DocxDocument.load(merged.save());
+    rejectAllRevisions(rejected);
+    expect(covers(bodyOf(rejected), "2")).toBe("old word");
+    const accepted = DocxDocument.load(merged.save());
+    acceptAllRevisions(accepted);
+    expect(canonicalBody(accepted)).toBe(canonicalBody(revised));
+  });
+
+  it("keeps the original's range start on kept words, with its end: no dangling end marker", () => {
+    // The comment went in the revision, the words stayed: the start marker went with them before.
+    const original = withComment(run("Keep ") + marked(1, "these words") + run(" end."), comment(1, "orig"));
+    const revised = loadBody(run("Keep these words end."));
+    const merged = compareDocuments(original, revised, { author: AUTHOR, date: DATE });
+    const body = bodyOf(merged);
+    const starts = [...body.matchAll(/<w:commentRangeStart w:id="(\d+)"/g)].map((m) => m[1]);
+    const ends = [...body.matchAll(/<w:commentRangeEnd w:id="(\d+)"/g)].map((m) => m[1]);
+    expect(starts).toEqual(ends);
+    expect(covers(body, starts[0])).toBe("these words");
+    const rejected = DocxDocument.load(merged.save());
+    rejectAllRevisions(rejected);
+    expect(covers(bodyOf(rejected), starts[0])).toBe("these words");
+  });
+
+  it("keeps a hyperlink or content control whole around the struck markers", () => {
+    for (const [open, close] of [['<w:hyperlink w:anchor="x">', "</w:hyperlink>"], ['<w:sdt><w:sdtPr><w:tag w:val="t"/></w:sdtPr><w:sdtContent>', "</w:sdtContent></w:sdt>"]]) {
+      const original = withComment(run("See ") + open + marked(1, "old link") + close + run(" here."), comment(1, "orig"));
+      const revised = withComment(run("See ") + open + marked(1, "new link") + close + run(" here."), comment(1, "changed"));
+      const merged = compareDocuments(original, revised, { author: AUTHOR, date: DATE });
+      expect(bodyOf(merged).match(new RegExp(open.slice(0, 8), "g"))).toHaveLength(1);
+      const accepted = DocxDocument.load(merged.save());
+      acceptAllRevisions(accepted);
+      expect(canonicalBody(accepted)).toBe(canonicalBody(revised));
+    }
+  });
+
+  it("strikes a deleted paragraph's comment markers with its words; a comment the revised holds on other words gets its own inserted range", () => {
+    // Left outside the w:del, the markers survived accept-all as orphans.
+    const gone = withComment(marked(1, "Gone paragraph") + "</w:p><w:p>" + run("Stay"), comment(1, "orig"));
+    const merged = compareDocuments(gone, loadBody(run("Stay")), { author: AUTHOR, date: DATE });
+    expect(bodyOf(merged)).toMatch(/<w:del [^>]*><w:commentRangeStart w:id="0"\/><w:r><w:delText[^>]*>Gone paragraph<\/w:delText><\/w:r><w:commentRangeEnd w:id="0"\/><w:r><w:commentReference w:id="0"\/><\/w:r><\/w:del>/);
+    const accepted = DocxDocument.load(merged.save());
+    acceptAllRevisions(accepted);
+    expect(bodyOf(accepted)).not.toMatch(/comment/);
+    // The same comment, unchanged, on other words: each review leaves one range, on its own words.
+    const original = withComment(marked(1, "Gone words") + "</w:p><w:p>" + run("Stay"), comment(1, "same"));
+    const revised = withComment(marked(1, "Stay"), comment(1, "same"));
+    const moved = compareDocuments(original, revised, { author: AUTHOR, date: DATE });
+    const kept = DocxDocument.load(moved.save());
+    acceptAllRevisions(kept);
+    expect(covers(bodyOf(kept), "1")).toBe("Stay");
+    expect(canonicalBody(kept)).toBe(canonicalBody(revised));
+    const back = DocxDocument.load(moved.save());
+    rejectAllRevisions(back);
+    expect(covers(bodyOf(back), "1")).toBe("Gone words");
+    expect(canonicalBody(back)).toBe(canonicalBody(original));
+  });
+
+  it("keeps one plain range for a comment both documents hold unchanged, around the words either review gives", () => {
+    const original = withComment(run("Kept, then ") + marked(1, "old words") + run(" and the end."), comment(1, "The same comment"));
+    const revised = withComment(run("Kept, then ") + marked(1, "new words") + run(" and the end."), comment(1, "The same comment"));
+    const merged = compareDocuments(original, revised, { author: AUTHOR, date: DATE });
+    expect(bodyOf(merged).match(/<w:commentRangeStart /g)).toHaveLength(1);
+    expect(bodyOf(merged).match(/<w:commentReference /g)).toHaveLength(1);
+    const accepted = DocxDocument.load(merged.save());
+    acceptAllRevisions(accepted);
+    expect(covers(bodyOf(accepted), "1")).toBe("new words");
+    const rejected = DocxDocument.load(merged.save());
+    rejectAllRevisions(rejected);
+    expect(covers(bodyOf(rejected), "1")).toBe("old words");
+  });
+});
+
+describe("compareDocuments — a mid-document section's page setup", () => {
+  const sect = (left: number): string => `<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="${left}" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr>`;
+  it("is tracked as a sectPrChange on the break paragraph, which stays paired", () => {
+    const { notes, merged } = roundTrip(para("First section.", { pPr: sect(1440) }) + para("Second section."), para("First section.", { pPr: sect(2880) }) + para("Second section."));
+    expect(notes).toEqual([]);
+    expect(collectRevisions(merged).map((r) => r.kind)).toEqual(["sectionFormat"]);
+  });
+});
+
+describe("compareDocuments — notes name the part", () => {
+  it("says which header shares no paragraph with its counterpart", () => {
+    const R = 'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"';
+    const withHeader = (text: string) =>
+      DocxDocument.load(
+        makeDocx({
+          "word/document.xml": `<w:document ${W_NS} ${R}><w:body>${para("Body.")}<w:sectPr><w:headerReference w:type="default" r:id="rId1"/></w:sectPr></w:body></w:document>`,
+          "word/_rels/document.xml.rels": `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/></Relationships>`,
+          "word/header1.xml": `<w:hdr ${W_NS}>${text}</w:hdr>`,
+        }),
+      );
+    // A table became a paragraph: nothing on either side is a paragraph the other has.
+    const onlyTable = `<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid><w:tr><w:tc><w:tcPr/>${para("Only")}</w:tc></w:tr></w:tbl>`;
+    const notes: CompareNote[] = [];
+    compareDocuments(withHeader(onlyTable), withHeader(para("Only")), { author: AUTHOR, date: DATE, onNote: (n) => notes.push(n) });
+    expect(notes.map((n) => n.detail)).toContain("the documents share no paragraph in word/header1.xml, so the final paragraph mark difference is left untracked");
+  });
+});
+
+describe("compareDocuments — a table's column grid", () => {
+  it("records a grid change with a table format change, so a review can take it back", () => {
+    // The grid record carries no author or date: alone, accept-all and
+    // reject-all left it in place and the body never came back to either side.
+    const grid = (a: number, b: number): string =>
+      `<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/></w:tblPr><w:tblGrid><w:gridCol w:w="${a}"/><w:gridCol w:w="${b}"/></w:tblGrid>` +
+      `<w:tr><w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr>${para("Left")}</w:tc><w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr>${para("Right")}</w:tc></w:tr></w:tbl>`;
+    const { notes, merged } = roundTrip(para("Before") + grid(4000, 4000), para("Before") + grid(2000, 6000));
+    expect(notes).toEqual([]);
+    expect(collectRevisions(merged).map((r) => r.kind)).toEqual(["tableFormat"]);
+  });
+});
+
 describe("compareDocuments — reuseRevised", () => {
   it("writes the result into the revised document, byte for byte the same as a copy", () => {
     const original = para("The quick brown fox jumps over the lazy dog.") + para("A second paragraph.");
@@ -710,5 +1145,129 @@ describe("compareDocuments — reuseRevised", () => {
     expect(result).toBe(revisedDoc);
     expect(result.save()).toEqual(viaCopy);
     expect(originalDoc.save()).toEqual(before);
+  });
+});
+
+describe("compareDocuments — options", () => {
+  it("dates the revisions now when no date is given", () => {
+    const merged = compareDocuments(loadBody(para("The quick brown fox.")), loadBody(para("The quick brown cat.")), { author: AUTHOR });
+    const xml = DocxDocument.load(merged.save()).pkg.text("word/document.xml") ?? "";
+    expect(xml).toMatch(/w:date="\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ"/);
+  });
+});
+
+describe("the last section's page setup", () => {
+  const PORTRAIT = `<w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="708" w:footer="708" w:gutter="0"/>`;
+  const LANDSCAPE = `<w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/><w:pgMar w:top="1440" w:right="1800" w:bottom="1440" w:left="1800" w:header="708" w:footer="708" w:gutter="0"/>`;
+
+  it("is tracked as a w:sectPrChange that reviews back to either side", () => {
+    const { merged } = roundTrip(para("Body text.") + `<w:sectPr>${PORTRAIT}</w:sectPr>`, para("Body text.") + `<w:sectPr>${LANDSCAPE}</w:sectPr>`);
+    expect(collectRevisions(merged).map((r) => r.kind)).toEqual(["sectionFormat"]);
+  });
+
+  it("is not tracked when it is the same", () => {
+    const merged = compareDocuments(loadBody(para("Body text.") + `<w:sectPr>${PORTRAIT}</w:sectPr>`), loadBody(para("Body text.") + `<w:sectPr>${PORTRAIT}</w:sectPr>`), { author: AUTHOR, date: DATE });
+    expect(collectRevisions(merged)).toHaveLength(0);
+  });
+
+  it("is not tracked when formatting changes are off", () => {
+    const merged = compareDocuments(loadBody(para("Body text.") + `<w:sectPr>${PORTRAIT}</w:sectPr>`), loadBody(para("Body text.") + `<w:sectPr>${LANDSCAPE}</w:sectPr>`), { author: AUTHOR, date: DATE, formatting: false });
+    expect(collectRevisions(merged)).toHaveLength(0);
+  });
+});
+
+describe("compareDocuments — comments and diagram parts", () => {
+  const R = 'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"';
+  const REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+  const rels = (extra: string) =>
+    `<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${extra}</Relationships>`;
+  const textOf = (xml: string | null | undefined) => [...(xml ?? "").matchAll(/<w:t[^>]*>([^<]*)/g)].map((m) => m[1]).join(" ");
+  const review = (original: DocxDocument, revised: DocxDocument) => {
+    const merged = compareDocuments(original, revised, { author: AUTHOR, date: DATE });
+    const accepted = DocxDocument.load(merged.save());
+    acceptAllRevisions(accepted);
+    const rejected = DocxDocument.load(merged.save());
+    rejectAllRevisions(rejected);
+    return { accepted, rejected };
+  };
+
+  it("brings a removed paragraph's comment back on reject-all", () => {
+    const commented = `<w:p><w:commentRangeStart w:id="0"/><w:r><w:t>Commented.</w:t></w:r><w:commentRangeEnd w:id="0"/><w:r><w:commentReference w:id="0"/></w:r></w:p>`;
+    const doc = (body: string, comments: string) =>
+      DocxDocument.load(
+        makeDocx({
+          "word/document.xml": `<w:document ${W_NS} ${R}><w:body>${body}</w:body></w:document>`,
+          "word/_rels/document.xml.rels": rels(`<Relationship Id="rId9" Type="${REL}/comments" Target="comments.xml"/>`),
+          "word/comments.xml": `<w:comments ${W_NS}>${comments}</w:comments>`,
+        }),
+      );
+    const note = `<w:comment w:id="0" w:author="A"><w:p><w:r><w:t>Check this.</w:t></w:r></w:p></w:comment>`;
+    const { accepted, rejected } = review(doc(para("Before.") + commented, note), doc(para("Before."), ""));
+    expect(textOf(rejected.pkg.text("word/comments.xml"))).toBe("Check this.");
+    const ref = /<w:commentReference w:id="(\d+)"/.exec(serializeXml(rejected.docRoot));
+    expect(rejected.pkg.text("word/comments.xml")).toContain(`w:id="${ref?.[1]}"`);
+    expect(serializeXml(accepted.docRoot)).not.toContain("commentReference");
+  });
+
+  it("strikes a diagram whose data part changed under the same name, and reject-all brings the old data back", () => {
+    const DGM = 'xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram"';
+    const diagram = `<w:p><w:r><w:drawing><dgm:relIds ${DGM} r:dm="rId5" r:lo="rId6" r:qs="rId7" r:cs="rId8"/></w:drawing></w:r></w:p>`;
+    const doc = (word: string) =>
+      DocxDocument.load(
+        makeDocx({
+          "word/document.xml": `<w:document ${W_NS} ${R}><w:body>${para("Before.")}${diagram}</w:body></w:document>`,
+          "word/_rels/document.xml.rels": rels(
+            ["diagramData:data1", "diagramLayout:layout1", "diagramQuickStyle:quickStyle1", "diagramColors:colors1"]
+              .map((t, i) => `<Relationship Id="rId${i + 5}" Type="${REL}/${t.split(":")[0]}" Target="diagrams/${t.split(":")[1]}.xml"/>`)
+              .join(""),
+          ),
+          "word/diagrams/data1.xml": `<dgm:dataModel ${DGM}><w:t ${W_NS}>${word}</w:t></dgm:dataModel>`,
+          "word/diagrams/layout1.xml": `<dgm:layoutDef ${DGM}/>`,
+          "word/diagrams/quickStyle1.xml": `<dgm:styleDef ${DGM}/>`,
+          "word/diagrams/colors1.xml": `<dgm:colorsDef ${DGM}/>`,
+        }),
+      );
+    const { accepted, rejected } = review(doc("Discover"), doc("Explore"));
+    const dataOf = (d: DocxDocument) => {
+      const id = /r:dm="(\w+)"/.exec(serializeXml(d.docRoot))?.[1] ?? "";
+      return textOf(d.pkg.text(d.documentRels.get(id)?.target ?? ""));
+    };
+    expect(dataOf(rejected)).toBe("Discover");
+    expect(dataOf(accepted)).toBe("Explore");
+  });
+});
+
+describe("compareDocuments — a joined paragraph's properties", () => {
+  const H1 = `<w:pStyle w:val="Heading1"/>`;
+  const control = (text: string) => `<w:sdt><w:sdtPr/><w:sdtContent>${para(text)}</w:sdtContent></w:sdt>`;
+
+  it("records the follower's original properties when the follower's own format changed", () => {
+    // parity-text: two paragraphs with the same words, justified and left.
+    const same = "Lorem ipsum dolor sit amet.";
+    roundTrip(
+      para("Title", { pPr: H1 }) + para(same, { pPr: `<w:jc w:val="both"/>` }) + para(same, { pPr: `<w:jc w:val="left"/>` }) + para("End."),
+      para(same + " Updated.", { pPr: `<w:jc w:val="both"/>` }) + para("Inserted.") + para(same, { pPr: `<w:jc w:val="left"/>` }) + para("End."),
+    );
+  });
+
+  it("finds the follower past range markers", () => {
+    // wild-wirfp: a paragraph inserted after a content control, then bookmark
+    // ends at body level, then a heading.
+    // The join takes the markers into the heading, where the bookmarks still
+    // end, so the check is the heading's style rather than the whole body.
+    const marks = `<w:bookmarkEnd w:id="1"/><w:bookmarkEnd w:id="2"/>`;
+    const merged = compareDocuments(loadBody(control("Cover") + marks + para("Heading", { pPr: H1 })), loadBody(control("Cover") + para("Inserted.") + marks + para("Heading", { pPr: H1 })), { author: AUTHOR, date: DATE });
+    for (const review of [acceptAllRevisions, rejectAllRevisions]) {
+      const doc = DocxDocument.load(merged.save());
+      review(doc);
+      expect(serializeXml(doc.docRoot)).toMatch(/<w:pStyle w:val="Heading1"\/><\/w:pPr>(<w:bookmarkEnd w:id="\d"\/>)*<w:r><w:t[^>]*>Heading/);
+    }
+  });
+
+  it("finds the follower past a block of the head's own class", () => {
+    // uspto-follow-on: an inserted paragraph, then an inserted content
+    // control, then a styled paragraph both documents hold.
+    const conclusion = para("Conclusion", { pPr: `<w:pStyle w:val="Conclusion"/>` });
+    roundTrip(control("Kept") + conclusion, control("Kept") + para("Inserted.") + control("Also inserted") + conclusion);
   });
 });

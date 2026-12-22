@@ -1,6 +1,7 @@
 import { checkboxStateElement, toggleCheckbox } from "../checkbox.js";
 import { CITATION_STYLES, citationText, documentBibliography, type CitationStyle } from "../citations.js";
-import { DocxDocument } from "../docx.js";
+import { DocxDocument, type ProtectionElement } from "../docx.js";
+import { PASSWORD_HASH_ATTRS } from "../protection.js";
 import { Run } from "../model.js";
 import { XmlElement, localName } from "../xml.js";
 import { convertTableToText, convertTextToTable, insertTableAfter } from "./blocks.js";
@@ -2337,6 +2338,56 @@ const removeWatermarkOperation = defineOperation<NoPayload>()({
   apply: ({ doc }) => removeWatermark(doc),
 });
 
+/** The attributes each protection element may carry on the wire: its own
+ * (§17.15.1.29, §17.15.1.93) and the password verifier's. */
+const PROTECTION_ATTRS: Record<ProtectionElement, readonly string[]> = {
+  documentProtection: ["edit", "formatting", "enforcement", ...PASSWORD_HASH_ATTRS],
+  writeProtection: ["recommended", ...PASSWORD_HASH_ATTRS],
+};
+
+/**
+ * Set or remove w:documentProtection (Restrict Editing) or w:writeProtection
+ * (read-only recommendation, password to modify) in settings.xml. The
+ * payload is the element's attributes by local name, in file order, so a
+ * password crosses the wire only as the salted hash the file stores and
+ * every replica writes the same bytes. DOCUMENT-scoped; rejection predicate
+ * is the change itself (the element already reads that way).
+ */
+const setProtectionOperation = defineOperation<{
+  element: ProtectionElement;
+  attrs: Record<string, string> | null;
+}>()({
+  kind: "setProtection",
+  address: "document",
+  category: "document",
+  description: "Set or remove the document's editing restriction (documentProtection) or write protection (writeProtection), given as the element's XML attributes; null removes the element.",
+  fields: [{ name: "element" }, { name: "attrs" }],
+  validate: ({ element, attrs }) => {
+    const allowed = PROTECTION_ATTRS[element];
+    if (!allowed) return "setProtection: bad element";
+    if (attrs === null) return null;
+    if (typeof attrs !== "object" || Array.isArray(attrs)) return "setProtection: bad attrs";
+    for (const [name, value] of Object.entries(attrs)) {
+      if (!allowed.includes(name)) return `setProtection: bad attribute ${name.slice(0, 40)}`;
+      if (typeof value !== "string" || value.length > 256) return "setProtection: bad attribute value";
+    }
+    return null;
+  },
+  apply: ({ doc, payload }) => doc.setProtectionAttrs(payload.element, payload.attrs),
+});
+
+/** Mark as Final, or take the mark off (the _MarkAsFinal custom property and
+ * cp:contentStatus). DOCUMENT-scoped; rejects when already in that state. */
+const setMarkedAsFinalOperation = defineOperation<{ final: boolean }>()({
+  kind: "setMarkedAsFinal",
+  address: "document",
+  category: "document",
+  description: "Mark the document as final, or remove the mark. Word opens a final document read-only.",
+  fields: [{ name: "final" }],
+  validate: ({ final }) => (typeof final === "boolean" ? null : "setMarkedAsFinal: bad final"),
+  apply: ({ doc, payload }) => doc.setMarkedAsFinal(payload.final),
+});
+
 const OPERATIONS = [
   setListTypeOperation,
   insertTableOperation,
@@ -2395,6 +2446,8 @@ const OPERATIONS = [
   insertHeaderFooterPresetOperation,
   setFootnoteOptionsOperation,
   setEndnoteOptionsOperation,
+  setProtectionOperation,
+  setMarkedAsFinalOperation,
 ] as const;
 
 // ---------------------------------------------------------------------------

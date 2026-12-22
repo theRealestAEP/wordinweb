@@ -3,9 +3,11 @@ import { minchoCovers } from "./mincho-coverage.js";
 import {
   DrawingContent,
   EmbeddedObjectReference,
+  FieldContent,
   Model3DReference,
   Paragraph,
   ParaProps,
+  Revision,
   Run,
   RunProps,
   Shape,
@@ -17,15 +19,16 @@ import { hasSegoeUIEmoji, TextMeasurer } from "./measure.js";
 import { MathBox, layoutMath } from "./math.js";
 import { localName, XmlElement } from "../xml.js";
 import { formatNumber } from "../parse/numbering.js";
+import { hyperlinkTarget } from "../parse/document.js";
 
 /** Apply a field's `\* <format>` general-formatting switch to a computed
- * number (Word's PAGE/NUMPAGES/SECTIONPAGES honour it, overriding the section's
- * pgNumType). Returns undefined when no numeric switch is present so the caller
- * keeps its default (section) formatting. The switch keyword is case-sensitive
- * in Word: `roman`→i, `ROMAN`→I. `ArabicDash` wraps the arabic value in hyphens
+ * number. The argument can immediately follow `\*`. Returns undefined when
+ * no numeric switch is present so the caller keeps its default formatting.
+ * The format keyword is case-sensitive in Word: `roman`→i, `ROMAN`→I.
+ * `ArabicDash` wraps the arabic value in hyphens
  * ("- 1 -"), matching Word's footer probe. */
-function starNumberFormat(instr: string, n: number): string | undefined {
-  const m = /\\\*\s+([A-Za-z]+)/.exec(instr);
+export function starNumberFormat(instr: string, n: number): string | undefined {
+  const m = /\\\*\s*([A-Za-z]+)/.exec(instr);
   if (!m) return undefined;
   switch (m[1]) {
     case "Arabic":
@@ -155,6 +158,10 @@ interface FragAtom {
   metricsStrut?: boolean;
   /** Render right-to-left (Arabic/Hebrew run). */
   rtl?: boolean;
+  /** Printed markup: this empty item stands where deleted text was (see
+   * Run.inBalloon). It is part of the word around it, so a line never
+   * breaks at it. */
+  changeAnchor?: true;
 }
 interface SpaceAtom {
   kind: "space";
@@ -196,12 +203,15 @@ interface ImageAtom {
   model3D?: Model3DReference;
   webVideo?: WebVideoReference;
   embeddedObject?: EmbeddedObjectReference;
+  /** Printed markup: the run's tracked changes (see LineSpan.changes). */
+  changes?: Revision[];
 }
 interface DrawingAtom {
   kind: "drawing";
   props: RunProps;
   font: FontSpec;
   drawing: DrawingContent;
+  changes?: Revision[];
 }
 interface MathAtom {
   kind: "math";
@@ -235,7 +245,7 @@ export function fontOf(props: RunProps, fallbackFamily: string): FontSpec {
     const scale = EA_FAMILY_RE.test(family) ? 0.52 : 0.65;
     size = Math.round(size * 1.5 * scale) / 1.5;
   }
-  return {
+  const font: FontSpec = {
     family,
     size,
     bold: props.bold ?? false,
@@ -245,6 +255,8 @@ export function fontOf(props: RunProps, fallbackFamily: string): FontSpec {
       props.kerningThreshold !== null &&
       size >= props.kerningThreshold,
   };
+  if (props.langBidi) font.lang = props.langBidi;
+  return font;
 }
 
 function displayText(text: string, props: RunProps): string {
@@ -268,6 +280,29 @@ function runPlainText(run: Run): string {
 /** Alphanumeric test for hyphen break context (word-internal only). */
 function isWordAlnum(ch: string | undefined): boolean {
   return ch !== undefined && /[\p{L}\p{Nd}]/u.test(ch);
+}
+
+/** Scripts written without spaces between words: Thai, Lao, Myanmar, Khmer. */
+const NO_SPACE_SCRIPT_RE = /[฀-໿က-႟ក-៿]/;
+/** Intl.Segmenter (ES2022), which the compile target's lib does not declare. */
+interface WordSegmenter {
+  segment(text: string): Iterable<{ index: number }>;
+}
+const intl = Intl as unknown as { Segmenter?: new (locale: undefined, options: { granularity: "word" }) => WordSegmenter };
+let wordSegmenter: WordSegmenter | null | undefined;
+
+/**
+ * Offsets inside a word of a script with no spaces between words where a
+ * line may break: the word boundaries Intl.Segmenter's dictionary finds
+ * (ICU's, the same source Word's Thai, Lao, Myanmar and Khmer breaking
+ * draws on). Empty where the host has no segmenter.
+ */
+function dictionaryBreaks(word: string): number[] {
+  if (wordSegmenter === undefined) wordSegmenter = intl.Segmenter ? new intl.Segmenter(undefined, { granularity: "word" }) : null;
+  if (!wordSegmenter) return [];
+  const out: number[] = [];
+  for (const segment of wordSegmenter.segment(word)) if (segment.index > 0) out.push(segment.index);
+  return out;
 }
 
 /**
@@ -441,6 +476,9 @@ export interface LineSpan {
     embeddedObject?: EmbeddedObjectReference;
   };
   drawing?: DrawingContent;
+  /** Printed markup: the tracked changes a picture's or drawing's run is
+   * part of (text carries its own through src.run.changes). */
+  changes?: Revision[];
   math?: MathBox;
   mathSrc?: XmlElement;
   props: RunProps;
@@ -480,6 +518,10 @@ export interface LineSpan {
   rtlLevel?: number;
   /** Editor-only: max caret x for this span (cell-confined hanging spaces). */
   caretClampX?: number;
+  /** A trailing space hung past the line's end (a wrap, a paragraph end): it draws no underline or strike, as in Word without w:ulTrailSpace. */
+  hanging?: boolean;
+  /** Printed markup: see FragAtom.changeAnchor. */
+  changeAnchor?: true;
   /** Render this span right-to-left (browser shapes/orders within the box). */
   rtl?: boolean;
   /** East-Asian ruby cluster: the base text rides in `text`; `ruby` carries
@@ -1020,6 +1062,42 @@ function brokenProj(b: BrokenParagraph): string {
   );
 }
 
+/** A paragraph that OPENS with a page/column break (before any real content,
+ * with content following) is a break-before: return its type and source run. A
+ * break-only paragraph, or one whose first content is text/tab/image, returns
+ * undefined (kept on the old flow). placeParagraph moves such a paragraph to
+ * the new page, and breakParagraph drops its break, so both read it here. */
+export function leadingBreakOf(para: Paragraph): { type: "page" | "column"; run: Run } | undefined {
+  let br: { type: "page" | "column"; run: Run } | undefined;
+  for (const child of para.children) {
+    const runs = child.type === "run" ? [child] : child.runs;
+    for (const r of runs) {
+      // Printed markup: deleted text is not on the line (Run.inBalloon).
+      if (r.inBalloon) continue;
+      for (const c of r.content) {
+        if (!br) {
+          if (c.kind === "break") {
+            if (c.breakType === "page" || c.breakType === "column") {
+              br = { type: c.breakType, run: r };
+              continue;
+            }
+            return undefined; // a line break opens the paragraph
+          }
+          if (c.kind === "text" && c.text.length === 0) continue;
+          return undefined; // real content precedes any break
+        }
+        // After the opening break: any real content confirms break-before.
+        if (c.kind === "text") {
+          if (c.text.length > 0) return br;
+          continue;
+        }
+        return br;
+      }
+    }
+  }
+  return undefined; // break with nothing after it (break-only paragraph)
+}
+
 export function breakParagraph(
   doc: DocxDocument,
   measurer: TextMeasurer,
@@ -1494,6 +1572,7 @@ function breakParagraphImpl(
         s.x = hx;
         hx += s.width;
         s.caretClampX = clamp;
+        s.hanging = true;
         line.spans.push(s);
       }
     }
@@ -1520,42 +1599,38 @@ function breakParagraphImpl(
   // (wild2-legal-nih-contract p154: "at:  wamuv://…BOB_HUG_Kudifup" |
   // "a_Sucumo.idi"; p142/p153 char-wrap past '/' and '_' separators).
   const hardWrapFrag = (atom: FragAtom) => {
-    let rest = atom.text;
-    while (rest.length > 0) {
+    const monotone = measurer.isPrefixWidthMonotone?.(atom.text, atom.font, atom.props.letterSpacing) === true;
+    let sliceOff = 0;
+    while (sliceOff < atom.text.length) {
+      const remaining = atom.text.length - sliceOff;
       const capacity = lineStartX(lineIndex) + availFor(lineIndex) - x;
       const fits = (n: number): boolean =>
-        measurer.width(rest.slice(0, n), atom.font, atom.props.letterSpacing) <= capacity;
+        measurer.width(atom.text.slice(sliceOff, sliceOff + n), atom.font, atom.props.letterSpacing) <= capacity;
       // How many characters fit: the LARGEST n whose prefix still fits, or 1
       // when not even one does.
       //
-      // Found by bisection rather than by walking n down one character at a
-      // time. Both find the same n — the predicate is monotone, because every
-      // added character contributes a non-negative advance — but the walk
-      // measures a prefix per character, and measuring is O(prefix), so
-      // fitting one line of a long token was O(token²). That is the whole of
-      // perf B10: a collab flood pastes tokens with no spaces into one run,
-      // every line then takes this emergency character-wrap path, and the
-      // receiving client burned 67% of its main thread re-measuring prefixes
-      // (292 MILLION characters measured for a 1.5 KB document in 12 s) until
-      // clicks took seconds to land. Bisection makes it O(token · log token).
-      //
-      // Monotonicity is NOT a safe assumption to leave implicit. Negative
-      // letter spacing (Word condensed text) makes a longer prefix measure
-      // narrower outright, and text measurement has its own non-monotone
-      // corners — kerning pairs, combining marks, joiners. So the bisection
-      // is not trusted on faith: its answer is VERIFIED against the boundary
-      // property, and anything that fails verification falls back to the
-      // exact walk for that fragment. Three cache-warm probes on the happy
-      // path buy a result that is checked rather than assumed.
+      // For monotone widths, double the search bound until it crosses the
+      // line edge, then bisect. Every measured prefix is bounded by twice
+      // the line's character count, so measurement totals O(n log n).
+      // Bisection over the whole remainder, including a whole-remainder
+      // verification on every line, measured O(n²) characters.
+      // Other measurers keep the existing verification and exact fallback.
       const walkDown = (): number => {
-        let n = rest.length;
+        let n = remaining;
         while (n > 1 && !fits(n)) n--;
         return n;
       };
       let take: number;
       if ((atom.props.letterSpacing ?? 0) >= 0) {
         let lo = 1;
-        let hi = rest.length;
+        let hi = remaining;
+        if (monotone) {
+          hi = 1;
+          while (hi < remaining && fits(hi)) {
+            lo = hi;
+            hi = Math.min(hi * 2, remaining);
+          }
+        }
         while (lo < hi) {
           const mid = lo + Math.ceil((hi - lo) / 2);
           if (fits(mid)) lo = mid;
@@ -1566,14 +1641,15 @@ function breakParagraphImpl(
         // more character does not, and the whole remainder does not fit
         // either (the walk starts at the top and would have stopped there).
         const verified =
-          (take === 1 || fits(take)) &&
-          (take === rest.length || !fits(take + 1)) &&
-          (take === rest.length || !fits(rest.length));
+          monotone ||
+          ((take === 1 || fits(take)) &&
+            (take === remaining || !fits(take + 1)) &&
+            (take === remaining || !fits(remaining)));
         if (!verified) take = walkDown();
       } else {
         take = walkDown();
       }
-      const piece = rest.slice(0, take);
+      const piece = atom.text.slice(sliceOff, sliceOff + take);
       const w = measurer.width(piece, atom.font, atom.props.letterSpacing);
       if (w > capacity + 0.01 && curLineWidth > 0) {
         // Not even one character fits after the existing content: break the
@@ -1581,8 +1657,7 @@ function breakParagraphImpl(
         flush(false, false);
         continue;
       }
-      const sliceOff = atom.text.length - rest.length;
-      const finalPiece = take === rest.length;
+      const finalPiece = take === remaining;
       cur.push({
         x,
         width: w,
@@ -1603,8 +1678,8 @@ function breakParagraphImpl(
       });
       curLineWidth += w;
       x += w;
-      rest = rest.slice(take);
-      if (rest.length > 0) flush(false, false);
+      sliceOff += take;
+      if (sliceOff < atom.text.length) flush(false, false);
     }
   };
 
@@ -1658,7 +1733,10 @@ function breakParagraphImpl(
       // level, dropping spacing-before). Emitting a mark line would overflow a
       // nearly-full preceding page and spuriously double-break (wild-gatech
       // title page -> phantom blank p3).
-      if (atom.breakType !== "line" && cur.length === 0 && lines.length === 0 && !trailing) {
+      // The line may already hold spans that draw nothing: the numbering
+      // label (it moves to the new page with the text) or an empty run. So
+      // leadingBreakOf, which placeParagraph also reads, decides; not cur.
+      if (atom.breakType !== "line" && lines.length === 0 && !trailing) {
         // Only the FIRST leading break is a break-BEFORE consumed by
         // placeParagraph (which does the block-level page/column move). A SECOND
         // (or later) consecutive break at the paragraph start creates a BLANK
@@ -1668,7 +1746,11 @@ function breakParagraphImpl(
         // page between "Before the breaks." and "After two...").
         if (!consumedLeadingBreak) {
           consumedLeadingBreak = true;
-          continue;
+          // placeParagraph moves the paragraph to the new page only when
+          // leadingBreakOf finds this break. Content that it counts but that
+          // draws nothing on the line (a SHAPE field with no text) leaves the
+          // break to this line; dropping it here lost the page break.
+          if (leadingBreakOf(para)) continue;
         }
         flush(false, true, atom.breakType);
         continue;
@@ -1759,10 +1841,11 @@ function breakParagraphImpl(
       const stop = { ...rawStop, pos: rawStop.pos - offset };
       const leader = stop.leader && stop.leader !== "none" ? stop.leader : undefined;
       let target = stop.pos;
+      // The aligned text's width: the upcoming text until the next tab or break.
+      let w = 0;
       if (stop.align === "right" || stop.align === "center" || stop.align === "decimal") {
         // Aligned stops position the upcoming text (until the next tab or
         // break) so it ends at / centers on the stop.
-        let w = 0;
         for (let j = ai + 1; j < atoms.length; j++) {
           const a = atoms[j];
           if (a.kind === "tab" || a.kind === "break") break;
@@ -1856,8 +1939,13 @@ function breakParagraphImpl(
       // (the tab span carries no bidi level), reversing the leader/number and
       // shifting every entry (yiddish TOC p214: digits painted reversed,
       // 112 -> 211, one-entry page drift).
+      // The wrap needs a leader or a run that would cross the line end: a
+      // decimal stop with no separator in its text ("175\"" between columns of
+      // a tabbed table) only right-aligns, and text that cannot reach the stop
+      // continues at the cursor on the same line, as in LibreOffice and Word.
       const aligned = (stop.align === "right" || stop.align === "decimal") && !bidiPara;
-      if (aligned && curLineWidth > 0 && x > target + 0.75) {
+      const crossesLineEnd = x + w > lineStartX(lineIndex) + availFor(lineIndex) + 0.01;
+      if (aligned && curLineWidth > 0 && x > target + 0.75 && (leader || crossesLineEnd)) {
         flush(false, false);
         ai--; // re-evaluate the tab from the fresh line's start
         continue;
@@ -2000,7 +2088,7 @@ function breakParagraphImpl(
         let headW = 0;
         while (glued && hi > minSpans) {
           const s = cur[hi - 1];
-          if (s.isSpace || !s.text || s.text === "\t" || s.image || s.drawing || s.breakAfter) break;
+          if (s.isSpace || (!s.text && !s.changeAnchor) || s.text === "\t" || s.image || s.drawing || s.breakAfter) break;
           headW += s.width;
           hi--;
         }
@@ -2033,6 +2121,7 @@ function breakParagraphImpl(
               }
             : undefined,
         drawing: atom.kind === "drawing" ? atom.drawing : undefined,
+        changes: atom.changes,
         props: atom.props,
         font: fontOf({}, fallbackFamily),
         // Keep the old fallback-font geometry for ordinary image lines, but
@@ -2132,7 +2221,7 @@ function breakParagraphImpl(
         const s = cur[hi - 1];
         // A noBreak space (word glued to a following NBSP) is not a break
         // opportunity: keep walking so the whole glued unit moves together.
-        if ((s.isSpace && !s.noBreak) || !s.text || s.text === "\t" || s.image || s.drawing) break;
+        if ((s.isSpace && !s.noBreak) || (!s.text && !s.changeAnchor) || s.text === "\t" || s.image || s.drawing) break;
         // A hyphen break opportunity ends the head: the hyphenated left part
         // stays on this line, only the current segment (+tail) moves down.
         if (s.breakAfter) {
@@ -2257,10 +2346,15 @@ function breakParagraphImpl(
         }
         // Word never breaks a word at a run boundary: the head (if any, and
         // if it isn't the whole line) moves down with the rest of the word.
+        // An inline object before the head is a break opportunity like a
+        // space: the word after it moves down whole (a fuzz case drew "two"
+        // after an inline text box and "zulu" of the same word on the next
+        // line).
+        const before = cur[hi - 1];
         const breakBeforeHead =
           hi > minSpans &&
           hi < cur.length &&
-          ((cur[hi - 1].isSpace && !cur[hi - 1].noBreak) || cur[hi - 1].breakAfter);
+          ((before.isSpace && !before.noBreak) || before.breakAfter || before.image !== undefined || before.drawing !== undefined);
         const head = breakBeforeHead ? cur.splice(hi) : [];
         for (const h of head) curLineWidth -= h.width;
         // A float in the MIDDLE of the column leaves free space on both sides;
@@ -2386,7 +2480,7 @@ function breakParagraphImpl(
     // this atom to a fresh line, where a mid-segment continuation re-insets.
     const padL = bdrPad && (!sameBdrAtom(atoms[ai - 1], atom) || curLineWidth === 0) ? bdrPad : 0;
     x += padL;
-    cur.push({ x, width: atom.width, text: atom.text, props: atom.props, font: atom.font, href: atom.href, src: atom.src, noteId: atom.noteId, metricsFont: atom.metricsFont, metricsStrut: atom.metricsStrut, breakAfter: atom.breakAfter, softHyphen: atom.softHyphen, pageRef: atom.pageRef, rtl: atom.rtl, rtlLevel: levelOf(atom.rtl), ruby: atom.ruby });
+    cur.push({ x, width: atom.width, text: atom.text, props: atom.props, font: atom.font, href: atom.href, src: atom.src, noteId: atom.noteId, metricsFont: atom.metricsFont, metricsStrut: atom.metricsStrut, breakAfter: atom.breakAfter, softHyphen: atom.softHyphen, pageRef: atom.pageRef, rtl: atom.rtl, rtlLevel: levelOf(atom.rtl), ruby: atom.ruby, changeAnchor: atom.changeAnchor });
     curLineWidth += padL + atom.width + bdrPadR;
     x += atom.width + bdrPadR;
     // A packed word may continue across formatting-run fragments, but an
@@ -3165,11 +3259,20 @@ function finishLine(
     // grid line overruns). Charging a text-snapped line its whole pitch cost
     // that page its final paragraph - two 41.6px lines whose glyph boxes end
     // at 1022.3 of 1026.53 - and spilled it onto a page Word does not have.
+    //
+    // An EXACT line sits its text at the BOTTOM of the box (the leading is
+    // above), so its fit extent runs to the raw font box under THAT
+    // baseline: charging the top-anchored glyph box let a tall exact line
+    // start where only its leading fit and paint its text past the page
+    // bottom (probe-sectadvance's 2865tw shims pushed down by a compare's
+    // insertions; Word moves such a line to the next page).
     fitHeight: gridImageFit
       ? height
       : gridObjSnap
         ? finalBaselineH - maxDescent + maxRawDescent
-        : Math.min(height, Math.max(maxNatural, maxAscent + maxDescent) - maxDescent + maxRawDescent),
+        : ls?.rule === "exact"
+          ? Math.min(height, finalBaselineH - maxDescent + maxRawDescent)
+          : Math.min(height, Math.max(maxNatural, maxAscent + maxDescent) - maxDescent + maxRawDescent),
     isLast,
     endsWithBreak,
   };
@@ -3344,6 +3447,18 @@ function buildAtoms(
     }
     if (baseProps.vanish) return;
     const font = fontOf(baseProps, fallbackFamily);
+    // Printed markup: deleted text prints in its balloon, not on the line
+    // (Run.inBalloon), so the line closes up as in Word's "Show Revisions in
+    // Balloons". An empty item keeps the text's place: the change bar and
+    // the balloon's leader start there. The balloon prints the text in the
+    // run's effective formatting.
+    if (run.inBalloon) {
+      for (const change of run.changes ?? []) for (const piece of change.deleted ?? []) if (piece.run === run) piece.props = baseProps;
+      // Its own props are the size alone: the run's border, shading or
+      // underline would give the empty item width or marks.
+      atoms.push({ kind: "frag", text: "", props: { size: baseProps.size }, font, width: 0, href, src: { run, t: null, offset: 0 }, changeAnchor: true });
+      return;
+    }
     // Kashida-justified paragraph: fold the per-glyph elongation into this RTL
     // run's letterSpacing so both line-breaking (measurer.width) and painting
     // (renderer reads props.letterSpacing) spread the Arabic glyphs. Non-RTL
@@ -3498,14 +3613,19 @@ function buildAtoms(
             model3D: content.model3D,
             webVideo: content.webVideo,
             embeddedObject: content.embeddedObject,
+            changes: run.changes,
           });
           break;
         case "anchor":
           anchors.push(content.shape);
           atoms.push({ kind: "anchorPoint", shape: content.shape });
+          // Printed markup: an empty text item at the anchor carries the
+          // run's tracked changes, so the line holding the anchor gets the
+          // change bar and the balloon, as Word bars that line.
+          if (run.changes) atoms.push({ kind: "frag", text: "", props, font, width: 0, href, src: { run, t: null, offset: 0 } });
           break;
         case "drawing":
-          atoms.push({ kind: "drawing", props, font, drawing: content });
+          atoms.push({ kind: "drawing", props, font, drawing: content, changes: run.changes });
           break;
         case "math": {
           const size = props.size ?? 14.666;
@@ -3534,7 +3654,9 @@ function buildAtoms(
             : content.customMarkFollows
               ? ""
             : (fields.noteMark?.(content.noteType, content.id) ?? "");
-          if (!text) break;
+          // The following text paints a custom mark; this empty fragment
+          // carries its note id so the reference line still reserves the note.
+          if (!text && !content.customMarkFollows) break;
           // Word's FootnoteReference style supplies superscript; force it
           // when the document's style chain doesn't, matching Word's look.
           const markProps = props.verticalAlign ? props : { ...props, verticalAlign: "superscript" as const };
@@ -3928,8 +4050,11 @@ function buildAtoms(
               isWordAlnum(beforeText[beforeText.length - 1]));
           if (runBoundaryWordBefore) hyBreaks.unshift(1);
         }
-        let breaks = softBreaks.length
-          ? [...new Set([...hyBreaks, ...softBreaks])].sort((a, b) => a - b)
+        // Thai, Lao, Myanmar and Khmer words run together: the dictionary's
+        // word boundaries are break opportunities, as a space's would be.
+        const dictBreaks = NO_SPACE_SCRIPT_RE.test(part) ? dictionaryBreaks(part) : [];
+        let breaks = softBreaks.length || dictBreaks.length
+          ? [...new Set([...hyBreaks, ...softBreaks, ...dictBreaks])].sort((a, b) => a - b)
           : hyBreaks;
         if (charRtl) {
           const set = new Set(breaks);
@@ -3938,7 +4063,7 @@ function buildAtoms(
           }
           breaks = [...set].sort((a, b) => a - b);
         }
-        const hySet = new Set(hyBreaks);
+        const hySet = new Set([...hyBreaks, ...dictBreaks]);
         const shSet = new Set(softBreaks);
         // A pure-digit word is a European Number regardless of the run's
         // w:rtl flag (UAX#9: EN takes an EVEN embedding level inside an RTL
@@ -4087,23 +4212,37 @@ function buildAtoms(
 
   for (const childEl of para.children) {
     if (childEl.type === "run") pushRun(childEl);
-    else for (const r of childEl.runs) pushRun(r, childEl.href ?? (childEl.anchor ? "#" + childEl.anchor : undefined));
+    else {
+      const target = childEl.field
+        ? hyperlinkTarget(resolveFieldInstruction(childEl.field.instruction, fields, childEl.field))
+        : childEl;
+      const href = target?.href ?? (target?.anchor ? "#" + target.anchor : undefined);
+      for (const r of childEl.runs) pushRun(r, href);
+    }
   }
   // A tracked paragraph mark shows as a pilcrow in the revision's colors: a
   // suggested line break is otherwise only text that moved down. It has no
-  // source element, so it is never hit-tested, saved or edited.
-  if (para.markRevision) {
+  // source element, so it is never hit-tested, saved or edited. Printed
+  // markup anchors the mark's changes (markChanges) on this run, a space,
+  // so they get a balloon and a bar; a deleted mark prints in its balloon
+  // ("Deleted: ¶"), not on the line.
+  if (para.markRevision || para.markChanges) {
     const last = para.children.at(-1);
     const lastRun = last?.type === "hyperlink" ? last.runs.at(-1) : last;
     const deleted = para.markRevision === "del";
     pushRun({
       type: "run",
-      props: {
-        ...(lastRun?.props ?? {}),
-        color: deleted ? "#D93025" : "#188038",
-        ...(deleted ? { strike: true } : { underline: "single" }),
-      },
-      content: [{ kind: "text", text: "\u00B6" }],
+      props: para.markRevision
+        ? {
+            ...(lastRun?.props ?? {}),
+            color: para.markRevisionColor ?? (deleted ? "#D93025" : "#188038"),
+            ...(deleted ? { strike: true } : { underline: "single" }),
+          }
+        : {},
+      // Printed, an inserted mark is no pilcrow: Word prints no formatting marks.
+      content: [{ kind: "text", text: para.markRevision && !para.markChanges ? "\u00B6" : " " }],
+      changes: para.markChanges,
+      ...(para.markChanges?.some((change) => change.deleted) ? { inBalloon: true as const } : {}),
     });
   }
   // East Asian punctuation compression: Word gives a fullwidth comma/period
@@ -4146,6 +4285,19 @@ function buildAtoms(
     else if (a.kind === "space") {
       if (prevNbsp) a.noBreak = true;
     } else prevNbsp = false;
+  }
+  // Printed markup: deleted text's empty items (FragAtom.changeAnchor)
+  // after the last word, before a line break or the paragraph's end, go
+  // ahead of the spaces there, so the spaces still hang past the line's end
+  // and the empty items never wrap to a line of their own.
+  for (let end = atoms.length; end > 0; end--) {
+    if (end < atoms.length && atoms[end].kind !== "break") continue;
+    let start = end;
+    while (start > 0 && (atoms[start - 1].kind === "space" || (atoms[start - 1] as FragAtom).changeAnchor)) start--;
+    const tail = atoms.slice(start, end);
+    if (!tail.some((a) => a.kind === "space")) continue;
+    const reordered = [...tail.filter((a) => a.kind !== "space"), ...tail.filter((a) => a.kind === "space")];
+    atoms.splice(start, end - start, ...reordered);
   }
   return { atoms, anchors };
 }
@@ -4197,8 +4349,16 @@ function mergeCaseFormat(instr: string, text: string): string {
   }
 }
 
+/** Evaluate nested fields in source order to form their parent's instruction. */
+export function resolveFieldInstruction(instruction: string, ctx: FieldContext, fieldKey?: object): string {
+  const parts = (fieldKey as FieldContent | undefined)?.instructionParts;
+  return parts
+    ? parts.map((part) => typeof part === "string" ? part : resolveField(part.instruction, part.cachedResult, ctx, part)).join("")
+    : instruction;
+}
+
 export function resolveField(instruction: string, cachedResult: string, ctx: FieldContext, fieldKey?: object): string {
-  const instr = instruction.trim();
+  const instr = resolveFieldInstruction(instruction, ctx, fieldKey).trim();
   const keyword = instr.split(/\s+/)[0]?.toUpperCase();
   switch (keyword) {
     case "PAGE": {
@@ -4230,6 +4390,8 @@ export function resolveField(instruction: string, cachedResult: string, ctx: Fie
       const value = ident && ctx.seq && fieldKey ? ctx.seq(ident, fieldKey, instr) : cachedResult || "";
       return /\\h(\s|$)/i.test(instr) ? "" : value;
     }
+    case "SET":
+      return "";
     case "REF": {
       // Word recomputes REF on open — the docx cache is stale (and this
       // repo's sanitizer remaps cached digits: gatech's table-of-figures
@@ -4340,36 +4502,36 @@ const DP_DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday
  * minute (m); the AM/PM designator renders UPPERCASE whatever the token's own
  * case (fixture token "am/pm", Word's PDF paints "PM"). */
 function formatDatePicture(d: Date, picture: string): string {
-  // Field values follow the document clock's UTC components. This keeps the
-  // same instant stable when a document is opened in another browser zone.
-  const h24 = d.getUTCHours();
+  // The machine's local time, as Word shows it (a server on UTC gets UTC).
+  const h24 = d.getHours();
   const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
   const pad = (n: number) => String(n).padStart(2, "0");
   const hasAmPm = /am\/pm/i.test(picture);
   // No /i flag: case is semantic (M=month, m=minute; H=24h, h=12h).
   return picture.replace(
-    /'[^']*'|yyyy|yy|MMMM|MMM|MM|M|dddd|ddd|dd|d|HH|H|hh|h|mm|m|ss|s|am\/pm|AM\/PM|Am\/Pm/g,
+    /'[^']*'|yyyy|yy|y|MMMM|MMM|MM|M|dddd|ddd|dd|d|HH|H|hh|h|mm|m|ss|s|am\/pm|AM\/PM|Am\/Pm/g,
     (tok) => {
       if (tok.startsWith("'")) return tok.slice(1, -1); // quoted literal
       switch (tok) {
-        case "yyyy": return String(d.getUTCFullYear());
-        case "yy": return pad(d.getUTCFullYear() % 100);
-        case "MMMM": return DP_MONTHS[d.getUTCMonth()];
-        case "MMM": return DP_MONTHS[d.getUTCMonth()].slice(0, 3);
-        case "MM": return pad(d.getUTCMonth() + 1);
-        case "M": return String(d.getUTCMonth() + 1);
-        case "dddd": return DP_DAYS[d.getUTCDay()];
-        case "ddd": return DP_DAYS[d.getUTCDay()].slice(0, 3);
-        case "dd": return pad(d.getUTCDate());
-        case "d": return String(d.getUTCDate());
+        case "yyyy": return String(d.getFullYear());
+        case "y":
+        case "yy": return pad(d.getFullYear() % 100);
+        case "MMMM": return DP_MONTHS[d.getMonth()];
+        case "MMM": return DP_MONTHS[d.getMonth()].slice(0, 3);
+        case "MM": return pad(d.getMonth() + 1);
+        case "M": return String(d.getMonth() + 1);
+        case "dddd": return DP_DAYS[d.getDay()];
+        case "ddd": return DP_DAYS[d.getDay()].slice(0, 3);
+        case "dd": return pad(d.getDate());
+        case "d": return String(d.getDate());
         case "HH": return pad(h24);
         case "H": return String(h24);
         case "hh": return pad(hasAmPm ? h12 : h24);
         case "h": return String(hasAmPm ? h12 : h24);
-        case "mm": return pad(d.getUTCMinutes());
-        case "m": return String(d.getUTCMinutes());
-        case "ss": return pad(d.getUTCSeconds());
-        case "s": return String(d.getUTCSeconds());
+        case "mm": return pad(d.getMinutes());
+        case "m": return String(d.getMinutes());
+        case "ss": return pad(d.getSeconds());
+        case "s": return String(d.getSeconds());
         default: return /^am\/pm$/i.test(tok) ? (h24 < 12 ? "AM" : "PM") : tok;
       }
     },

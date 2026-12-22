@@ -15,6 +15,10 @@ export interface FontMetrics {
 
 export interface TextMeasurer {
   width(text: string, font: FontSpec, letterSpacing?: number): number;
+  /** Whether each suffix of this text has nondecreasing prefix widths.
+   * Lets emergency wrapping search near the line end without measuring the
+   * entire remaining token on every line. */
+  isPrefixWidthMonotone?(text: string, font: FontSpec, letterSpacing?: number): boolean;
   metrics(font: FontSpec): FontMetrics;
   /** The browser's own font box (fontBoundingBoxAscent/Descent) for the
    * resolved first face of this font's CSS stack, when the host can know it.
@@ -31,7 +35,7 @@ export interface TextMeasurer {
 
 export function fontKey(font: FontSpec): string {
   const paint = font.paintFamily && font.paintFamily !== font.family ? `${font.paintFamily}>` : "";
-  return `${font.bold ? "bold " : ""}${font.italic ? "italic " : ""}${font.kerning ? "kern " : ""}${font.size}px ${paint}${font.family}`;
+  return `${font.bold ? "bold " : ""}${font.italic ? "italic " : ""}${font.kerning ? "kern " : ""}${font.lang ? `${font.lang} ` : ""}${font.size}px ${paint}${font.family}`;
 }
 
 /**
@@ -66,6 +70,12 @@ const METRIC_SUBSTITUTES: Record<string, string> = {
   // wrap and paginate like Word rather than the OS "Times" (~subtly different
   // advances) or a sans fallback.
   times: "Times New Roman",
+  // The classic Mac faces of Word for the Macintosh documents, as Word on
+  // Windows substitutes them.
+  "new york": "Times New Roman",
+  geneva: "Arial",
+  chicago: "Arial",
+  monaco: "Courier New",
   corbel: "Gill Sans",
   constantia: "Hoefler Text",
   "lucida sans": "Lucida Grande",
@@ -87,6 +97,12 @@ const METRIC_SUBSTITUTES: Record<string, string> = {
  * out in one breaks lines exactly where Word does. The rest are visual
  * stand-ins: right line pitch, different widths. */
 const METRIC_COMPATIBLE = new Set(["Carlito", "Caladea", "Times New Roman"]);
+
+/** The substitute the CSS stack tries after `family`, metric-compatible or
+ * a visual stand-in. */
+export function substituteFamily(family: string): string | undefined {
+  return METRIC_SUBSTITUTES[family.toLowerCase()];
+}
 
 /** The metric-compatible substitute for `family`, if it has one. A loaded
  * one makes the face effectively present for Word parity. */
@@ -186,6 +202,28 @@ const QUARTER_PT_PX = 1 / 3;
 
 export function quantizeQuarterPt(px: number): number {
   return Math.round(px / QUARTER_PT_PX) * QUARTER_PT_PX;
+}
+
+/** The metrics of a family the tables above know, whatever host measures;
+ * undefined for any other family. */
+export function tabledMetrics(font: FontSpec): FontMetrics | undefined {
+  const fam = normalizeFamily(font.family, !!font.bold, !!font.italic).family.toLowerCase();
+  const exact = WORD_FONT_METRICS[fam] ?? BAKED_FONT_METRICS[fam];
+  if (!exact) return undefined;
+  // lineHeight stays RAW here: Word applies the paragraph line-spacing
+  // multiple to the raw font height and quantizes the RESULT to
+  // quarter-points (msa: Arial 11pt x 1.15 = 14.546 -> 14.5pt, not
+  // 12.75 x 1.15). finishLine does that final quantization. The
+  // baseline's below-share, though, is quantized at single spacing
+  // (cross-font probe gaps sit on quarter-points).
+  const totalQ = quantizeQuarterPt((exact.asc + exact.desc + exact.gap) * font.size);
+  const aboveQ = quantizeQuarterPt((exact.asc + exact.gap) * font.size);
+  return {
+    ascent: exact.asc * font.size,
+    descent: exact.desc * font.size,
+    lineHeight: (exact.asc + exact.desc + exact.gap) * font.size,
+    lineDescent: Math.max(0, totalQ - aboveQ),
+  };
 }
 
 /** Some documents name the styled FACE as the font family — e.g. Word resolves
@@ -325,6 +363,15 @@ function evictLru(cache: Map<string, unknown>, max: number): void {
 const WIDTH_GENERATION_MAX = 50000;
 /** Ink extents are only asked for by math radicals, so this stays small. */
 const INK_CACHE_MAX = 4000;
+/** Canvas measurements per context, see CanvasMeasurer.setFont. */
+const CANVAS_MEASURES = 20000;
+
+function canvasContext(): CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D {
+  if (typeof OffscreenCanvas !== "undefined") {
+    return new OffscreenCanvas(1, 1).getContext("2d") as OffscreenCanvasRenderingContext2D;
+  }
+  return document.createElement("canvas").getContext("2d") as CanvasRenderingContext2D;
+}
 
 /**
  * Canvas-based measurer for browsers. Word's single line spacing derives from
@@ -334,6 +381,7 @@ const INK_CACHE_MAX = 4000;
  */
 export class CanvasMeasurer implements TextMeasurer {
   private ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
+  private measures = 0;
   private widthCache = new Map<string, number>();
   /** The previous, full generation of widthCache. */
   private olderWidthCache = new Map<string, number>();
@@ -343,16 +391,19 @@ export class CanvasMeasurer implements TextMeasurer {
   private currentFont = "";
 
   constructor() {
-    if (typeof OffscreenCanvas !== "undefined") {
-      const c = new OffscreenCanvas(1, 1);
-      this.ctx = c.getContext("2d") as OffscreenCanvasRenderingContext2D;
-    } else {
-      const c = document.createElement("canvas");
-      this.ctx = c.getContext("2d") as CanvasRenderingContext2D;
-    }
+    this.ctx = canvasContext();
   }
 
   private setFont(font: FontSpec): void {
+    // Chromium keeps a shaped-text cache in each canvas context that grows
+    // with every distinct string measured and is freed only with the context
+    // (a 400-page document's count pass left 180 MB of it). A fresh context
+    // every CANVAS_MEASURES measurements keeps it small; widths do not change.
+    if (++this.measures > CANVAS_MEASURES) {
+      this.ctx = canvasContext();
+      this.currentFont = "";
+      this.measures = 0;
+    }
     const css = cssFont(font);
     const key = `${css}\0${font.kerning ? "normal" : "none"}`;
     if (key !== this.currentFont) {
@@ -467,24 +518,8 @@ export class CanvasMeasurer implements TextMeasurer {
     const key = fontKey(font);
     let m = this.metricsCache.get(key);
     if (m === undefined) {
-      const fam = normalizeFamily(font.family, !!font.bold, !!font.italic).family.toLowerCase();
-      const exact = WORD_FONT_METRICS[fam] ?? BAKED_FONT_METRICS[fam];
-      if (exact) {
-        // lineHeight stays RAW here: Word applies the paragraph line-spacing
-        // multiple to the raw font height and quantizes the RESULT to
-        // quarter-points (msa: Arial 11pt x 1.15 = 14.546 -> 14.5pt, not
-        // 12.75 x 1.15). finishLine does that final quantization. The
-        // baseline's below-share, though, is quantized at single spacing
-        // (cross-font probe gaps sit on quarter-points).
-        const totalQ = quantizeQuarterPt((exact.asc + exact.desc + exact.gap) * font.size);
-        const aboveQ = quantizeQuarterPt((exact.asc + exact.gap) * font.size);
-        m = {
-          ascent: exact.asc * font.size,
-          descent: exact.desc * font.size,
-          lineHeight: (exact.asc + exact.desc + exact.gap) * font.size,
-          lineDescent: Math.max(0, totalQ - aboveQ),
-        };
-      } else {
+      m = tabledMetrics(font);
+      if (!m) {
         this.setFont(font);
         const tm = this.ctx.measureText("Mg");
         const ascent = tm.fontBoundingBoxAscent ?? font.size * 0.8;
@@ -504,6 +539,10 @@ export class CanvasMeasurer implements TextMeasurer {
  * print-accurate, but stable — layout unit tests assert against it.
  */
 export class ApproxMeasurer implements TextMeasurer {
+  isPrefixWidthMonotone(_text: string, _font: FontSpec, letterSpacing = 0): boolean {
+    return letterSpacing >= 0;
+  }
+
   width(text: string, font: FontSpec, letterSpacing = 0): number {
     // Same explicit soft-hyphen rule as CanvasMeasurer: U+00AD is zero-width.
     if (text.includes("\u00AD")) text = text.replace(/\u00AD/g, "");

@@ -9,6 +9,23 @@
  * for every mainstream producer (Word, LibreOffice, Google Docs export).
  */
 
+/** An XML part is malformed or uses declarations OOXML does not allow. */
+export class XmlParseError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "XmlParseError";
+  }
+}
+
+/** Check even parts whose contents the document reader does not use. */
+export function rejectXmlDeclarations(input: string): void {
+  if (!input.includes("<!")) return;
+  const markup = /<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<\?[\s\S]*?\?>|<!/g;
+  for (const match of input.matchAll(markup)) {
+    if (match[0] === "<!") throw new XmlParseError("XML parse error: DOCTYPE and entity declarations are not allowed");
+  }
+}
+
 export interface XmlElement {
   name: string;
   attrs: Record<string, string>;
@@ -50,7 +67,10 @@ export function decodeEntities(s: string): string {
         body[1] === "x" || body[1] === "X"
           ? parseInt(body.slice(2), 16)
           : parseInt(body.slice(1), 10);
-      return Number.isFinite(code) ? String.fromCodePoint(code) : m;
+      if (!Number.isFinite(code) || code < 0 || code > 0x10ffff) {
+        throw new XmlParseError("XML parse error: invalid character reference");
+      }
+      return String.fromCodePoint(code);
     }
     return ENTITIES[body] ?? m;
   });
@@ -67,9 +87,29 @@ export interface XmlParseLimits {
 }
 export const DEFAULT_XML_LIMITS: XmlParseLimits = {
   maxLength: 64 * 1024 * 1024, // 64 MB of XML text
-  maxNodes: 4_000_000,
+  maxNodes: 2_000_000,
   maxDepth: 512,
 };
+
+/** The elements an XML part's bytes hold, and how many of them are
+ * paragraphs or table cells (local name p or tc), counted without parsing.
+ * A start tag inside a comment or CDATA section counts too. */
+export function countElements(bytes: Uint8Array): { elements: number; blocks: number } {
+  let elements = 0;
+  let blocks = 0;
+  for (let i = bytes.indexOf(0x3c); i !== -1; i = bytes.indexOf(0x3c, i + 1)) {
+    const c = bytes[i + 1];
+    if (c === 0x2f /* / */ || c === 0x21 /* ! */ || c === 0x3f /* ? */) continue;
+    elements++;
+    // The local name: after a colon in the name, if there is one.
+    let j = i + 1;
+    let local = j;
+    while (j < bytes.length && !isNameEnd(bytes[j])) if (bytes[j++] === 0x3a /* : */) local = j;
+    const length = j - local;
+    if ((length === 1 && bytes[local] === 0x70) /* p */ || (length === 2 && bytes[local] === 0x74 && bytes[local + 1] === 0x63) /* tc */) blocks++;
+  }
+  return { elements, blocks };
+}
 
 /**
  * A copy of `s` that does not point into the string it was cut from. V8
@@ -84,7 +124,7 @@ function own(s: string): string {
 
 export function parseXml(input: string, limits: XmlParseLimits = DEFAULT_XML_LIMITS): XmlElement {
   if (input.length > limits.maxLength) {
-    throw new Error(`XML parse error: input exceeds ${limits.maxLength} bytes`);
+    throw new XmlParseError(`XML parse error: input exceeds ${limits.maxLength} bytes`);
   }
   let i = 0;
   const n = input.length;
@@ -109,7 +149,7 @@ export function parseXml(input: string, limits: XmlParseLimits = DEFAULT_XML_LIM
   };
 
   const fail = (msg: string): never => {
-    throw new Error(`XML parse error at offset ${i}: ${msg}`);
+    throw new XmlParseError(`XML parse error at offset ${i}: ${msg}`);
   };
 
   while (i < n) {
@@ -140,10 +180,7 @@ export function parseXml(input: string, limits: XmlParseLimits = DEFAULT_XML_LIM
         if (top !== root) top.text += own(input.slice(i + 9, end));
         i = end + 3;
       } else {
-        // DOCTYPE or other declaration — skip to next '>'
-        const end = input.indexOf(">", i);
-        if (end === -1) fail("unterminated declaration");
-        i = end + 1;
+        fail("DOCTYPE and entity declarations are not allowed");
       }
     } else if (c1 === "/") {
       const end = input.indexOf(">", i + 2);
@@ -204,7 +241,7 @@ export function parseXml(input: string, limits: XmlParseLimits = DEFAULT_XML_LIM
       i = j + 1;
     }
   }
-  if (root.children.length === 0) throw new Error("XML parse error: no root element");
+  if (root.children.length === 0) throw new XmlParseError("XML parse error: no root element");
   return root.children[0];
 }
 
@@ -278,11 +315,15 @@ export function onOff(el: XmlElement | undefined): boolean | undefined {
 
 // ---------- serialization (for docx write-back) ----------
 
+// One pass, and none at all for the many strings with nothing to escape:
+// three chained replaces were a seventh of a large compare's time.
+const TEXT_ESCAPES: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;" };
+const ATTR_ESCAPES: Record<string, string> = { ...TEXT_ESCAPES, '"': "&quot;", "\n": "&#10;", "\r\n": "&#10;" };
 function escapeText(s: string): string {
-  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  return /[&<>]/.test(s) ? s.replace(/[&<>]/g, (c) => TEXT_ESCAPES[c]) : s;
 }
 function escapeAttr(s: string): string {
-  return escapeText(s).replace(/"/g, "&quot;").replace(/\r?\n/g, "&#10;");
+  return /[&<>"\n]/.test(s) ? s.replace(/[&<>"]|\r?\n/g, (c) => ATTR_ESCAPES[c]) : s;
 }
 
 /**

@@ -4,6 +4,13 @@ export { parseXml, localName, child, children, attr } from "./xml.js";
 export type { XmlElement } from "./xml.js";
 export { Package, resolvePartPath, FIXED_ZIP_MTIME } from "./zip.js";
 export { DocxDocument } from "./docx.js";
+export type { LoadOptions } from "./docx.js";
+export { PasswordError } from "./password.js";
+export { encryptPackage, decryptPackage, isEncryptedPackage } from "./encryption.js";
+export type { DocumentProtection, EditRestriction, ProtectionElement } from "./docx.js";
+export { docToDocx } from "./doc/hooks.js";
+export type { ConvertHooks } from "./doc/convert.js";
+export { isWordDocumentFile } from "./doc/streams.js";
 export { layoutDocument, layoutDocumentAsync, relayoutHeadersFooters } from "./layout/engine.js";
 export type { LayoutOptions, AsyncLayoutOptions, MergeRecord } from "./layout/engine.js";
 export { clearBreakCache } from "./layout/inline.js";
@@ -65,6 +72,8 @@ export type {
   RegisteredOperationKind,
 } from "./edit/registry.js";
 export { DocxEditor } from "./edit/editor.js";
+export { permittedElements, protectionBlockReason, styleBlockReason } from "./edit/protection.js";
+export type { EditAction, EditBlockReason } from "./edit/protection.js";
 export type { EditorIntent } from "./edit/editor.js";
 export type { ObjectArrangeAction, SelectedObjectCommand, SelectedObjectContext, SelectedObjectKind } from "./edit/editor.js";
 export { SELECTED_OBJECT_COMMANDS, availableObjectCommands, removeDrawingRun } from "./edit/editor.js";
@@ -102,7 +111,7 @@ export type {
   CaretTarget,
   DeleteRange,
 } from "./edit/suggest.js";
-export { compareDocuments, compareDocx } from "./edit/compare/index.js";
+export { compareDocuments } from "./edit/compare/index.js";
 export { estimateCompareMemory } from "./edit/compare/memory.js";
 export type { CompareMemoryEstimate } from "./edit/compare/memory.js";
 export type { CompareOptions, CompareNote } from "./edit/compare/index.js";
@@ -113,6 +122,7 @@ export type { EncodedCaret } from "./edit/ids.js";
 export { applyInsertText, applySplitParagraph, applyDeleteRange, applyInsertSeparator, applyDeleteSeparator } from "./edit/mutations.js";
 export type { EditCaret, MutationCtx, SplitResult, DeleteSeparatorResult } from "./edit/mutations.js";
 export { defaultProvenance, recordedProvenance } from "./edit/provenance.js";
+export { readWordDate, wordDate } from "./word-date.js";
 export type { EditProvenance } from "./edit/provenance.js";
 export { isLastCellOfTable } from "./edit/tables.js";
 export { insertTableAfter, convertTextToTable, convertTableToText, plainTextOf, setParagraphAlignment, setPageLayout, insertImageAt, exactLineHeightAt, mergeParagraphBackward, siblingParagraph, paragraphOf, topLevelBlockOf, setParagraphStyle, paragraphStyleIdOf } from "./edit/blocks.js";
@@ -350,6 +360,13 @@ export type { TextStatistics } from "./word-count.js";
 export { deleteMath, linearizeMath, parseMathLinear, setMathLinear, moveMath, insertMathAt, mathLinearOf } from "./edit/math.js";
 export { printPages, buildPrintHtml } from "./render/dom.js";
 export { renderForPrint } from "./render/print.js";
+export { layoutDocumentStream } from "./layout/engine.js";
+export type { StreamLayoutOptions, StreamLayoutResult, Prescan } from "./layout/engine.js";
+export { openStreamingDocument } from "./stream/body.js";
+export type { StreamingDocument } from "./stream/body.js";
+export { fetchSource, bytesSource } from "./stream/source.js";
+export type { ByteSource } from "./stream/source.js";
+// The PDF renderer (Node only: fonts and files) is the package's "./pdf" entry.
 export type { FindMatch, FindOptions, FindStory, ReplaceAllResult, ReplaceAllCompilation, ReplaceIntentBody, WireRange } from "./edit/find.js";
 export { cellShadingAt } from "./edit/tables.js";
 export type { TableOp } from "./edit/tables.js";

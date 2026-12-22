@@ -219,7 +219,14 @@ export function LocalEditor({
       const doc = docRef.current;
       if (!doc || !dirtyRef.current || savingRef.current) return;
       savingRef.current = true;
-      void writeSlot(() => doc.saveAsync().finally(() => { savingRef.current = false; }));
+      // A document with a password stays encrypted in browser storage.
+      void writeSlot(async () => {
+        try {
+          return doc.password === undefined ? await doc.saveAsync() : doc.saveFile();
+        } finally {
+          savingRef.current = false;
+        }
+      });
     }, autosaveMs);
     // The page may not live long enough for an async save, so a flush saves
     // synchronously, and replaces an interval save that is still compressing.
@@ -227,7 +234,7 @@ export function LocalEditor({
       const a = apiRef.current;
       if (!a || !(dirtyRef.current || savingRef.current)) return;
       saveEpochRef.current++;
-      const bytes = a.save();
+      const bytes = a.saveFile();
       void writeSlot(() => bytes);
     };
     const onVis = () => { if (document.visibilityState === "hidden") flush(); };
@@ -268,7 +275,7 @@ export function LocalEditor({
     // blanking is ABORTED: proceeding would let the next autosave overwrite
     // the slot, and the banner + Download are the only honest exits then.
     const archive = apiRef.current
-      ? store.put(localBundle(localDocKey(Date.now()), apiRef.current.save()))
+      ? store.put(localBundle(localDocKey(Date.now()), apiRef.current.saveFile()))
       : Promise.resolve();
     void archive
       .then(() => {
@@ -359,7 +366,7 @@ export function LocalEditor({
   /** FILE MENU — Download. The edited bytes, under the name they came in as. */
   const downloadDocument = () => {
     if (!api) return;
-    const blob = new Blob([api.save() as BlobPart], {
+    const blob = new Blob([api.saveFile() as BlobPart], {
       type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     });
     const a = document.createElement("a");
@@ -376,6 +383,9 @@ export function LocalEditor({
   /** The last go-live failure, shown in the reopened modal. */
   const [goError, setGoError] = useState<string | null>(null);
 
+  /** Read on each render; opening the share modal renders it fresh. */
+  const encrypted = api?.password() !== undefined;
+
   const phaseCopy: Record<GoLivePhase, string> = {
     encrypt: "Encrypting…",
     upload: "Uploading…",
@@ -385,7 +395,7 @@ export function LocalEditor({
     // A code is REQUIRED (owner's call): a shared link is a capability, and
     // this is the second factor that keeps a link on its own from being one.
     // The button is disabled without it; this guard covers the Enter key.
-    if (!api || !code.trim()) return;
+    if (!api || !code.trim() || api.password() !== undefined) return;
     setGoing(true);
     setGoError(null);
     setModalOpen(false);
@@ -592,6 +602,7 @@ export function LocalEditor({
             setLoading(null);
           }}
           onError={() => setLoading(null)}
+          onPasswordRequired={() => setLoading(null)}
           onMissingFonts={setMissingFonts}
         />
       </div>
@@ -607,6 +618,12 @@ export function LocalEditor({
             <p>
               WordInWeb encrypts this document in your browser. The server only relays encrypted edits.
             </p>
+            {encrypted && (
+              <p data-testid="golive-encrypted" style={{ background: "#fff3cd", padding: "6px 10px", borderRadius: 6 }}>
+                This document has a password. As in Word, a password-encrypted document cannot be edited together.
+                Remove the password (Review &gt; Encrypt) to share it.
+              </p>
+            )}
             {goError && (
               <p data-testid="golive-error" style={{ background: "#f8d7da", padding: "6px 10px", borderRadius: 6 }}>
                 {goError}
@@ -640,7 +657,7 @@ export function LocalEditor({
               {/* REQUIRED, and the empty field is the whole enforcement: no
                   minimum, no strength rules, no suggestions. Whatever they
                   type is the code. */}
-              <button data-testid="start-collab" disabled={going || !code.trim()} onClick={startCollab}>
+              <button data-testid="start-collab" disabled={going || !code.trim() || encrypted} onClick={startCollab}>
                 {going ? "Starting…" : "Start collaboration"}
               </button>
             </div>

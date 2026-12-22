@@ -1,6 +1,7 @@
 import { diffArrays } from "diff";
+import { wordDate } from "../../word-date.js";
 import { DocxDocument } from "../../docx.js";
-import { XmlElement, child, cloneXml, localName, parseXml, sameXml, serializeXml } from "../../xml.js";
+import { XmlElement, child, cloneXml, localName, sameXml, serializeXml } from "../../xml.js";
 import {
   RevisionMeta,
   acceptAllRevisions,
@@ -12,12 +13,14 @@ import {
   recordParagraphFormatChange,
   recordRowFormatChange,
   recordRunFormatChange,
+  recordSectionFormatChange,
   recordTableFormatChange,
   recordTableGridChange,
   revisionWrapper,
+  MARKERS,
 } from "../suggest.js";
-import { CONTAINERS, ContentToken, Placed, ReadOptions, isPassenger, paragraphText, readParagraph, runPropsKey, sliceItems, textBoxesIn } from "./content.js";
-import { histogramMatch } from "./histogram.js";
+import { CONTAINERS, ContentToken, Placed, ReadOptions, isCommentMarker, isPassenger, paragraphText, readParagraph, runPropsKey, sliceItems, textBoxesIn } from "./content.js";
+import { Key, histogramMatch } from "./histogram.js";
 import { COMPARE_TUNING, normalizeText, similarity, similarityFloor } from "./text.js";
 
 /**
@@ -61,10 +64,15 @@ import { COMPARE_TUNING, normalizeText, similarity, similarityFloor } from "./te
  * INSIDE it). Such a paragraph is never word-diffed: if it changed at all it
  * is struck whole and the new one inserted whole, and `onNote` says so.
  *
- * **Headers, footers, footnotes, endnotes, comments, styles and numbering —
- * NOT compared.** The result carries `revised`'s. `onNote` reports when
- * `original`'s differ, so a reviewer is never told "no change" about something
- * that was never looked at.
+ * **Headers, footers, footnotes and endnotes — compared as the body is.** A
+ * header or footer the last section has on one side alone is compared against
+ * nothing, so it comes out wholly inserted or struck. No revision can carry
+ * the section's reference to it, so `onNote` reports that change.
+ *
+ * **Styles and numbering — NOT compared.** The result carries `revised`'s.
+ * `onNote` reports when `original`'s differ, so a reviewer is never told "no
+ * change" about something that was never looked at. Comments go with the
+ * text they mark: struck text keeps the original's comment.
  *
  * **Moves — not detected, by architecture.** `RevisionKind` has no moveFrom /
  * moveTo member and nothing in suggest.ts writes those elements, so a move is
@@ -88,6 +96,10 @@ export interface CompareNote {
     | "no-common-paragraph"
     /** Original-only content referencing a relationship the result does not have. */
     | "unresolved-relationship"
+    /** The last section gained or lost a header or footer; the reference is not a revision, so one review leaves it empty. */
+    | "header-footer-reference"
+    /** A document setting differs (w:evenAndOddHeaders, w:mirrorMargins); no revision carries it, so the result keeps the revised one. */
+    | "settings"
     /** An input held tracked changes; it was compared as if they were accepted. */
     | "existing-revisions-accepted";
   detail: string;
@@ -96,8 +108,8 @@ export interface CompareNote {
 export interface CompareOptions {
   /** Who the revisions are attributed to. */
   author: string;
-  /** ISO 8601 timestamp for every w:date written. */
-  date: string;
+  /** ISO 8601 timestamp for every w:date written. Default: the current time. */
+  date?: string;
   /**
    * Report formatting-only differences as tracked format revisions. Default
    * true; Word exposes the same switch.
@@ -121,7 +133,7 @@ export interface CompareOptions {
   reuseRevised?: boolean;
 }
 
-interface Ctx {
+export interface Ctx {
   doc: DocxDocument;
   /** The document deleted content is cloned OUT of; see adoptFromOriginal. */
   original: DocxDocument;
@@ -136,12 +148,22 @@ interface Ctx {
   scope: { from: string | null; into: string | null };
   /** Original note id -> the result's id for the same note (compareNotes). */
   noteIds: Record<"footnote" | "endnote", Map<string, string>>;
+  /** The note pairs compareNotes made by position alone, for settleLeftoverNotes to check against the body. */
+  leftoverNotes: Record<"footnote" | "endnote", LeftoverNote[]>;
+  /** Original comment id -> the result's id for that comment (adoptComment). */
+  commentIds: Map<string, string>;
+  /** The ids of the comments adoptComment copied into the result from the original. */
+  commentCopies: Set<string>;
+  /** Each side's comment id -> the key its references compare by (commentPairs). */
+  commentKeys: CommentPairs;
+  /** The container being compared when it is not the body (a header part, "footnote 3"), for the notes. */
+  container?: string;
 }
 
 /** Where a block ended up, which is what decides the paragraph-mark revisions. */
-type BlockClass = "kept" | "inserted" | "deleted";
+export type BlockClass = "kept" | "inserted" | "deleted";
 
-interface Entry {
+export interface Entry {
   el: XmlElement;
   cls: BlockClass;
 }
@@ -172,19 +194,60 @@ export function compareDocuments(
   return compareInto(accepted(original, "original", false), merged === revised && !reuse ? revised.clone() : merged, options);
 }
 
-function compareInto(original: DocxDocument, merged: DocxDocument, options: CompareOptions, lean?: LeanBodies): DocxDocument {
+function compareInto(original: DocxDocument, merged: DocxDocument, options: CompareOptions): DocxDocument {
   // Every revision takes an id; with none issued the body is the clone's own,
   // untouched, and its model needs no rebuild (refresh was a sixth of the time
   // on a document compared with itself).
   let issued = 0;
-  const ctx: Ctx = {
+  const ctx = compareContext(original, merged, options, () => issued++, { original: commentRefs(original.docRoot), revised: commentRefs(merged.docRoot) });
+
+  const originalBody = child(original.docRoot, "body");
+  const mergedBody = child(merged.docRoot, "body");
+  if (!originalBody || !mergedBody) throw new Error("document.xml has no w:body");
+
+  // Before the body is touched, merged holds exactly the revised parts.
+  reportUncomparedParts(original, merged, ctx);
+  const headerFooterPairs = pairHeadersFooters(original, merged);
+  // Notes first: struck body text carries the ORIGINAL's note references,
+  // and adoptFromOriginal re-points them through the ids this settles.
+  compareNotes("footnote", original, merged, ctx);
+  compareNotes("endnote", original, merged, ctx);
+
+  const tail = mergedBody.children.filter((c) => localName(c.name) === "sectPr");
+  const entries = alignBlocks(blockList(originalBody, "sectPr"), blockList(mergedBody, "sectPr"), ctx);
+  applyParagraphMarks(entries, ctx);
+  mergedBody.children = [...entries.map((e) => e.el), ...tail];
+  giveStruckReferencesTheirOwnNotes("footnote", merged, ctx);
+  giveStruckReferencesTheirOwnNotes("endnote", merged, ctx);
+
+  compareHeadersFooters(original, merged, headerFooterPairs, ctx);
+  compareLastSection(original, merged, ctx);
+  compareSettings(original, merged, ctx);
+
+  if (issued > 0) merged.refresh();
+  return merged;
+}
+
+/**
+ * What one compare carries through every step. Revisions are written into
+ * `merged`; `onIssue` is called for each revision id taken.
+ */
+export function compareContext(
+  original: DocxDocument,
+  merged: DocxDocument,
+  options: CompareOptions,
+  onIssue: () => void = () => {},
+  commentOrder: { original: string[]; revised: string[] } = { original: [], revised: [] },
+): Ctx {
+  merged.makePlainDocument();
+  return {
     doc: merged,
     original,
     meta: {
       author: options.author,
-      date: options.date,
+      date: options.date ?? wordDate(),
       nextId: () => {
-        issued++;
+        onIssue();
         return merged.nextRevisionId();
       },
     },
@@ -193,244 +256,94 @@ function compareInto(original: DocxDocument, merged: DocxDocument, options: Comp
     note: options.onNote ?? (() => {}),
     scope: { from: null, into: null },
     noteIds: { footnote: new Map(), endnote: new Map() },
+    leftoverNotes: { footnote: [], endnote: [] },
+    commentIds: new Map(),
+    commentCopies: new Set(),
+    commentKeys: commentPairs(original, merged, commentOrder),
   };
+}
 
-  const originalBody = child(original.docRoot, "body");
-  const mergedBody = child(merged.docRoot, "body");
-  if (!originalBody || !mergedBody) throw new Error("document.xml has no w:body");
-
-  // Before the body is touched, merged holds exactly the revised parts.
-  reportUncomparedParts(original, merged, ctx);
-  const headerFooterPairs = pairHeadersFooters(original, merged, lean);
-  // Notes first: struck body text carries the ORIGINAL's note references,
-  // and adoptFromOriginal re-points them through the ids this settles.
-  compareNotes("footnote", original, merged, ctx, lean);
-  compareNotes("endnote", original, merged, ctx, lean);
-
-  if (lean) {
-    compareDeferredBodies(lean, ctx);
-  } else {
-    const tail = mergedBody.children.filter((c) => localName(c.name) === "sectPr");
-    const entries = alignBlocks(blockList(originalBody, "sectPr"), blockList(mergedBody, "sectPr"), ctx);
-    applyParagraphMarks(entries, ctx);
-    mergedBody.children = [...entries.map((e) => e.el), ...tail];
-    giveStruckReferencesTheirOwnNotes("footnote", merged, ctx);
-    giveStruckReferencesTheirOwnNotes("endnote", merged, ctx);
-  }
-
-  for (const [from, into] of headerFooterPairs) {
-    const oRoot = original.headerFooterRoot(from);
-    const mRoot = merged.headerFooterRoot(into);
-    if (oRoot && mRoot) compareContainer(oRoot, mRoot, { ...ctx, scope: { from, into } });
-  }
-
-  // A deferred body has no model to rebuild.
-  if (issued > 0 && !lean) merged.refresh();
-  return merged;
+interface CommentPairs {
+  original: Map<string, string>;
+  revised: Map<string, string>;
+  /** Original id -> revised id, for the comments paired by content under another id. */
+  renumbered: Map<string, string>;
 }
 
 /**
- * Compare two .docx files and return the result's bytes: what
- * `compareDocuments(load(original), load(revised)).save()` returns, byte for
- * byte, in a fraction of the memory.
- *
- * Neither body is ever held as one tree. Each loads as its top-level blocks'
- * XML text (DocxDocument's deferBody); each block is read once for its
- * fingerprint and its saved form; and only the blocks the alignment leaves
- * unmatched, or matches with a difference, are parsed again, compared,
- * marked, and written back as text. A document that needs the whole tree
- * (one with tracked changes of its own, percentage-width tables or charts,
- * which save() rewrites from the model) goes through compareDocuments.
+ * Which comment of the original each comment of the revised document is,
+ * as the key both sides' references compare by. A comment pairs with one of
+ * the same author, initials, date and text first, so two documents that
+ * number the same comments differently (a .doc and the .docx Word made of
+ * it, or a renumbering save) match; the rest pair by id, as before.
  */
-export function compareDocx(original: Uint8Array, revised: Uint8Array, options: CompareOptions): Uint8Array {
-  const lean = readLeanBodies(original, revised);
-  if (!lean) {
-    return compareDocuments(DocxDocument.load(original), DocxDocument.load(revised), { ...options, reuseRevised: true }).save();
+function commentPairs(original: DocxDocument, revised: DocxDocument, order: { original: string[]; revised: string[] }): CommentPairs {
+  // The comments in the order the body refers to them, so two alike pair in their places.
+  const list = (doc: DocxDocument, refs: string[]): { id: string; content: string }[] => {
+    const rank = new Map<string, number>();
+    refs.forEach((id, i) => { if (!rank.has(id)) rank.set(id, i); });
+    return (doc.commentsTree()?.children ?? [])
+      .filter((c) => localName(c.name) === "comment")
+      .map((c) => ({
+        id: c.attrs["w:id"],
+        content: [c.attrs["w:author"], c.attrs["w:initials"], c.attrs["w:date"], ...c.children.map(paragraphText)].join("\u0000"),
+      }))
+      .sort((a, b) => (rank.get(a.id) ?? Infinity) - (rank.get(b.id) ?? Infinity));
+  };
+  const o = list(original, order.original);
+  const r = list(revised, order.revised);
+  const keys: CommentPairs = { original: new Map(), revised: new Map(), renumbered: new Map() };
+  const pair = (a: string, b: string): void => {
+    const key = `comment ${keys.original.size}`;
+    keys.original.set(a, key);
+    keys.revised.set(b, key);
+    if (a !== b) keys.renumbered.set(a, b);
+  };
+  const free = (c: { id: string }): boolean => !keys.revised.has(c.id);
+  // The same comment, in document order (two alike pair first with first); then the rest by id.
+  for (const a of o) {
+    if (keys.original.has(a.id)) continue;
+    const b = r.find((c) => free(c) && c.content === a.content);
+    if (b) pair(a.id, b.id);
   }
-  return compareInto(lean.original.doc, lean.merged.doc, options, lean).save();
+  for (const a of o) if (!keys.original.has(a.id) && r.some((c) => free(c) && c.id === a.id)) pair(a.id, a.id);
+  return keys;
+}
+
+/** Whether an element named `name` is anywhere under `el`. */
+function has(el: XmlElement, name: string): boolean {
+  return el.children.some((c) => localName(c.name) === name || has(c, name));
 }
 
 /**
- * Both bodies loaded deferred, or null when either needs the whole tree. On
- * null the deferred loads are already unreachable, so the whole-tree compare
- * does not hold them too.
+ * Every w:fldSimple under `el` rewritten in place as the runs Word writes
+ * for the same field: begin, the instruction, separate, the result, end.
  */
-function readLeanBodies(original: Uint8Array, revised: Uint8Array): LeanBodies | null {
-  const o = DocxDocument.load(original, { deferBody: true });
-  if (needsWholeTree(o)) return null;
-  const r = DocxDocument.load(revised, { deferBody: true });
-  if (needsWholeTree(r)) return null;
-  return { original: readDeferredBody(o, false), merged: readDeferredBody(r, true) };
+function fieldsInRuns(el: XmlElement): void {
+  const w = el.name.slice(0, el.name.length - localName(el.name).length);
+  const run = (inner: XmlElement): XmlElement => ({ name: `${w}r`, attrs: {}, children: [inner], text: "" });
+  const fldChar = (type: string): XmlElement => run({ name: `${w}fldChar`, attrs: { "w:fldCharType": type }, children: [], text: "" });
+  el.children = el.children.flatMap((c) => {
+    fieldsInRuns(c);
+    if (localName(c.name) !== "fldSimple") return [c];
+    const instr: XmlElement = { name: `${w}instrText`, attrs: { "xml:space": "preserve" }, children: [], text: c.attrs["w:instr"] ?? "" };
+    return [fldChar("begin"), run(instr), fldChar("separate"), ...c.children, fldChar("end")];
+  });
 }
 
-/** Tracked-change markup. */
-export const TRACKED_CHANGE =
-  /<w:(?:ins|del|moveFrom|moveTo|rPrChange|pPrChange|sectPrChange|tblPrChange|tblGridChange|trPrChange|tcPrChange|numberingChange|cellIns|cellDel|cellMerge)[\s>/]/;
-
-/** What compareDocx cannot do block by block (see compareDocx). */
-export const WHOLE_TREE = new RegExp(`${TRACKED_CHANGE.source}|<w:tblW\\b[^>]*w:w="[^"]*%"|ProgID="Package"`);
-
-function needsWholeTree(doc: DocxDocument): boolean {
-  if (doc.docRoot.name !== "w:document") return true;
-  if (collectRevisions(doc).length > 0) return true;
-  if ([...doc.documentRels.values()].some((rel) => rel.type.endsWith("/chart"))) return true;
-  return (doc.deferredBody ?? []).some((block) => WHOLE_TREE.test(block));
-}
-
-/** A deferred body read once: each block's saved form and fingerprint, and what the rest of compare needs from the body. */
-interface LeanBody {
-  doc: DocxDocument;
-  blocks: string[];
-  fingerprints: string[];
-  /** Each section-ending paragraph's w:sectPr, in order. */
-  sections: XmlElement[];
-  /** Note reference ids in document order. */
-  noteRefs: Record<"footnote" | "endnote", string[]>;
-}
-
-interface LeanBodies {
-  original: LeanBody;
-  merged: LeanBody;
-}
-
-function readDeferredBody(doc: DocxDocument, isResult: boolean): LeanBody {
-  const body: LeanBody = { doc, blocks: [], fingerprints: [], sections: [], noteRefs: { footnote: [], endnote: [] } };
-  // The result's body as loaded, for save() to tell whether it changed: the
-  // same strings as `blocks` except where preparing a block changed it.
-  const loaded: string[] = [];
-  for (const raw of doc.deferredBody ?? []) {
-    const el = parseXml(raw);
-    const before = isResult ? serializeXml(el) : "";
-    doc.prepareDeferredBlock(el);
-    const xml = serializeXml(el);
-    body.blocks.push(xml);
-    if (isResult) loaded.push(before === xml ? xml : before);
-    body.fingerprints.push(blockFingerprint(el, doc));
-    if (localName(el.name) === "p") {
-      const sectPr = child(child(el, "pPr"), "sectPr");
-      if (sectPr) body.sections.push(sectPr);
-    }
-    const walk = (e: XmlElement): void => {
-      const ln = localName(e.name);
-      if (ln === "footnoteReference") body.noteRefs.footnote.push(e.attrs["w:id"]);
-      else if (ln === "endnoteReference") body.noteRefs.endnote.push(e.attrs["w:id"]);
-      for (const c of e.children) walk(c);
-    };
-    walk(el);
-  }
-  if (isResult) doc.rememberLoadedBody(loaded);
-  doc.setDeferredBody(body.blocks);
-  return body;
-}
-
-/**
- * The body compare of compareInto, a stretch at a time. Anchored blocks whose
- * text is identical stay text; the blocks of each gap, and anchored blocks
- * that differ, are parsed, emitted exactly as alignBlocks would, and written
- * back to text once their paragraph marks are settled. A stretch's marks
- * touch only the kept paragraph before it and read the one after, so every
- * entry before the latest anchor is final once that anchor is placed.
- */
-function compareDeferredBodies(lean: LeanBodies, ctx: Ctx): void {
-  const O = lean.original;
-  const R = lean.merged;
-  const parse = (side: LeanBody, i: number): XmlElement => {
-    const el = parseXml(side.blocks[i]);
-    side.doc.prepareDeferredBlock(el);
-    return el;
-  };
-  type Slot = { el: XmlElement | null; xml?: string; cls: BlockClass };
-  const element = (slot: Slot): Entry => {
-    if (!slot.el) {
-      slot.el = parseXml(slot.xml!);
-      R.doc.prepareDeferredBlock(slot.el);
-    }
-    return slot as Entry;
-  };
-  // compareInto settles every paragraph mark after the whole body, so mark
-  // revisions take their ids after all the body's other revisions. Here each
-  // stretch is settled as soon as it is complete, with a stand-in id that is
-  // swapped for the real one, in the same order, once the body is done.
-  let stand = 0;
-  const markCtx: Ctx = { ...ctx, meta: { ...ctx.meta, nextId: () => `dxw-mark-${stand++}` as unknown as number } };
+/** The comment reference ids under `root`, in document order. */
+function commentRefs(root: XmlElement): string[] {
   const out: string[] = [];
-  // Compared blocks that hold note references stay trees until the note pass
-  // below: written and read back, an emptied wrapper (<w:ins></w:ins>, whose
-  // one child is the editor's placeholder run) would come back self-closing.
-  const NOTE_REF = /<w:(?:footnote|endnote)Reference /;
-  const trees = new Map<number, XmlElement>();
-  let pending: Slot[] = [];
-  const settle = (keepLast: boolean): void => {
-    if (pending.some((slot) => slot.cls !== "kept")) applyParagraphMarks(pending.map(element), markCtx);
-    const last = keepLast ? pending.pop() : undefined;
-    for (const slot of pending) {
-      const xml = slot.el ? serializeXml(slot.el) : slot.xml!;
-      if (slot.el && NOTE_REF.test(xml)) trees.set(out.length, slot.el);
-      out.push(xml);
-    }
-    pending = last ? [last] : [];
+  const walk = (e: XmlElement): void => {
+    if (localName(e.name) === "commentReference") out.push(e.attrs["w:id"]);
+    for (const c of e.children) walk(c);
   };
-
-  // Sparse: a gap's blocks are parsed into them for that gap only.
-  const oEls: XmlElement[] = new Array(O.blocks.length);
-  const rEls: XmlElement[] = new Array(R.blocks.length);
-  let oAt = 0;
-  let rAt = 0;
-  for (const anchor of [...histogramMatch(O.fingerprints, R.fingerprints), { a: O.blocks.length, b: R.blocks.length }]) {
-    const anchored = anchor.a < O.blocks.length && anchor.b < R.blocks.length;
-    if (anchor.a > oAt || anchor.b > rAt) {
-      for (let i = oAt; i < anchor.a; i++) oEls[i] = parse(O, i);
-      for (let j = rAt; j < anchor.b; j++) rEls[j] = parse(R, j);
-      // emitGap looks at the block after the gap.
-      if (anchored) rEls[anchor.b] = parse(R, anchor.b);
-      if (pending.length > 0) element(pending[pending.length - 1]);
-      emitGap(oEls, rEls, oAt, anchor.a, rAt, anchor.b, pending as Entry[], ctx);
-      for (let i = oAt; i < anchor.a; i++) delete oEls[i];
-      for (let j = rAt; j < anchor.b; j++) delete rEls[j];
-    }
-    if (anchored) {
-      if (O.blocks[anchor.a] === R.blocks[anchor.b]) {
-        pending.push({ el: null, xml: R.blocks[anchor.b], cls: "kept" });
-      } else {
-        pending.push(emitMatched(parse(O, anchor.a), rEls[anchor.b] ?? parse(R, anchor.b), ctx));
-      }
-      delete rEls[anchor.b];
-      settle(true);
-    }
-    oAt = anchor.a + 1;
-    rAt = anchor.b + 1;
-  }
-  settle(false);
-  // The marks' real ids, taken before the note pass's, as compareInto does.
-  const ids = Array.from({ length: stand }, () => String(ctx.meta.nextId()));
-
-  // One note, one reference: the blocks that hold references, in order, are
-  // all giveStruckReferencesTheirOwnNotes needs to see. A block kept as text
-  // was never compared, so reading it again gives it back unchanged.
-  const withRefs = out.flatMap((xml, i) => (NOTE_REF.test(xml) ? [i] : []));
-  if (withRefs.length > 0) {
-    const tree = (i: number): XmlElement => {
-      const kept = trees.get(i);
-      if (kept) return kept;
-      const el = parseXml(out[i]);
-      R.doc.prepareDeferredBlock(el);
-      return el;
-    };
-    const body: XmlElement = { name: "w:body", attrs: {}, children: withRefs.map(tree), text: "" };
-    giveStruckReferencesTheirOwnNotes("footnote", ctx.doc, ctx, body);
-    giveStruckReferencesTheirOwnNotes("endnote", ctx.doc, ctx, body);
-    withRefs.forEach((i, k) => (out[i] = serializeXml(body.children[k])));
-  }
-  if (stand > 0) {
-    for (let i = 0; i < out.length; i++) {
-      if (out[i].includes('"dxw-mark-')) out[i] = out[i].replace(/"dxw-mark-(\d+)"/g, (_, n: string) => `"${ids[Number(n)]}"`);
-    }
-  }
-  R.doc.setDeferredBody(out);
+  walk(root);
+  return out;
 }
 
 /** Align and diff one container's blocks in place (a header, a note). */
-function compareContainer(oRoot: XmlElement, mRoot: XmlElement, ctx: Ctx): void {
+export function compareContainer(oRoot: XmlElement, mRoot: XmlElement, ctx: Ctx): void {
   const o = blockList(oRoot);
   const m = blockList(mRoot);
   if (o.length === m.length && o.every((el, i) => sameXml(el, m[i]))) return;
@@ -442,42 +355,256 @@ function compareContainer(oRoot: XmlElement, mRoot: XmlElement, ctx: Ctx): void 
 }
 
 /**
- * Header and footer parts paired across the documents: section by section,
- * kind by kind (default, first, even), each pair once.
+ * A header or footer part on each side of the compare, or the last
+ * section's on one side alone when the other side's last section shows
+ * none of that kind and type.
  */
-function pairHeadersFooters(original: DocxDocument, merged: DocxDocument, lean?: LeanBodies): [string, string][] {
+export interface HeaderFooterPair {
+  kind: "header" | "footer";
+  type: "default" | "first" | "even";
+  from: string | null;
+  into: string | null;
+  /** An original section shows `into` too, or it is paired with another
+   * original part already: the last section's change goes into a copy of
+   * it that the last section alone references. */
+  shared?: true;
+}
+
+/**
+ * Header and footer parts paired across the documents: section by section,
+ * kind by kind (default, first, even), each pair once. A section without a
+ * reference of a kind shows the previous section's part, as Word does, so
+ * it pairs that part. `sections` gives each side's section breaks that are
+ * not in its tree, in order, ahead of those that are.
+ *
+ * The last section's references with no counterpart come out one-sided. An
+ * earlier section's do not: a section-break paragraph whose references
+ * differ is struck and reinserted whole (pairable), which carries them.
+ */
+export function pairHeadersFooters(
+  original: DocxDocument,
+  merged: DocxDocument,
+  sections?: { original: XmlElement[]; merged: XmlElement[] },
+): HeaderFooterPair[] {
   const refs = (doc: DocxDocument): Map<string, string> => {
     const out = new Map<string, string>();
     const body = child(doc.docRoot, "body");
-    // A deferred body's tree holds only the body's own sectPr; its section
-    // breaks were read from the blocks.
-    const scanned = lean ? (doc === original ? lean.original : lean.merged).sections : null;
     const sects = [
-      ...(scanned ?? []),
+      ...((doc === original ? sections?.original : sections?.merged) ?? []),
       ...(body?.children ?? []).flatMap((c) =>
         localName(c.name) === "sectPr" ? [c] : localName(c.name) === "p" ? [child(child(c, "pPr"), "sectPr")].filter((x): x is XmlElement => !!x) : [],
       ),
     ];
+    const shown = new Map<string, string>();
     sects.forEach((sp, i) => {
       for (const ref of sp.children) {
         const ln = localName(ref.name);
         if (ln !== "headerReference" && ln !== "footerReference") continue;
         const target = doc.documentRels.get(ref.attrs["r:id"])?.target;
-        if (target) out.set(`${i}:${ln}:${ref.attrs["w:type"] ?? "default"}`, target);
+        if (target) shown.set(`${ln}:${ref.attrs["w:type"] ?? "default"}`, target);
       }
+      // The body's own section properties are the last section's.
+      const section = body?.children.includes(sp) ? "last" : String(i);
+      for (const [kindType, target] of shown) out.set(`${section}:${kindType}`, target);
     });
     return out;
   };
+  const theirs = refs(original);
   const mine = refs(merged);
-  const pairs: [string, string][] = [];
-  const done = new Set<string>();
-  for (const [key, from] of refs(original)) {
+  const pairs: HeaderFooterPair[] = [];
+  const paired = { from: new Set<string>(), into: new Map<string, string>() };
+  const parse = (key: string): Pick<HeaderFooterPair, "kind" | "type"> => {
+    const [, ln, type] = key.split(":");
+    return { kind: ln === "headerReference" ? "header" : "footer", type: type as HeaderFooterPair["type"] };
+  };
+  const pair = (key: string, from: string, into: string): void => {
+    paired.from.add(from);
+    paired.into.set(into, from);
+    pairs.push({ ...parse(key), from, into });
+  };
+  const same = (from: string, into: string): boolean => {
+    const oRoot = original.headerFooterRoot(from);
+    const mRoot = merged.headerFooterRoot(into);
+    return !!oRoot && !!mRoot && sameXml(oRoot, mRoot);
+  };
+  /** An original section other than `key`'s shows `into`: its struck
+   * section break keeps the reference, so the part must keep its content. */
+  const shownByOriginal = (key: string, into: string): boolean => [...theirs].some(([k, target]) => target === into && k !== key);
+  // A part with the same content on both sides is the same part: at its
+  // own section first, then under its own name at another section (a
+  // reference moved), then under any name when its section is gone or the
+  // other's is new (a removed or added section shifts the ones after it,
+  // and Word renumbers the parts). Then a part under its own name at its
+  // own section. The rest pair section by section.
+  for (const [key, from] of theirs) {
     const into = mine.get(key);
-    if (!into || done.has(into)) continue;
-    done.add(into);
-    pairs.push([from, into]);
+    if (into && !paired.into.has(into) && same(from, into)) pair(key, from, into);
+  }
+  for (const [key, from] of theirs) {
+    if (paired.from.has(from)) continue;
+    const gone = !mine.has(key);
+    const found = [...mine].find(([k, target]) => !paired.into.has(target) && (target === from || gone || !theirs.has(k)) && same(from, target));
+    if (found) pair(key, from, found[1]);
+  }
+  // A part under its own name at its own section, its content changed, is
+  // that part: it pairs ahead of a section whose reference moved onto it.
+  for (const [key, from] of theirs) {
+    const into = mine.get(key);
+    if (into === from && !paired.from.has(from) && !paired.into.has(into)) pair(key, from, into);
+  }
+  for (const [key, from] of theirs) {
+    const into = mine.get(key);
+    if (!into) {
+      if (key.startsWith("last:")) pairs.push({ ...parse(key), from, into: null });
+      continue;
+    }
+    if (!key.startsWith("last:")) {
+      if (!paired.into.has(into)) pair(key, from, into);
+      continue;
+    }
+    if (paired.into.get(into) === from) continue;
+    // The last section's part pairs with another original part already, or
+    // an original section shows it too (headers A/B became A/A, or B/A): a
+    // copy takes the change, and the part stays as it is for that section.
+    if (paired.into.has(into)) pairs.push({ ...parse(key), from, into, shared: true });
+    else if (same(from, into)) continue;
+    else if (shownByOriginal(key, into)) pairs.push({ ...parse(key), from, into, shared: true });
+    else pair(key, from, into);
+  }
+  for (const [key, into] of mine) {
+    if (key.startsWith("last:") && !theirs.has(key) && !paired.into.has(into)) pairs.push({ ...parse(key), from: null, into, ...(shownByOriginal(key, into) ? { shared: true } : {}) });
   }
   return pairs;
+}
+
+/**
+ * The last section's page setup (size, orientation, margins, columns and the
+ * rest of w:sectPr), tracked as a w:sectPrChange holding the original's when
+ * it differs. The header and footer references are compareHeadersFooters'.
+ */
+export function compareLastSection(original: DocxDocument, merged: DocxDocument, ctx: Ctx): void {
+  if (!ctx.formatting) return;
+  const before = child(child(original.docRoot, "body"), "sectPr");
+  const after = child(child(merged.docRoot, "body"), "sectPr");
+  if (!after) return;
+  if (sectionContents(before) === sectionContents(after)) return;
+  recordSectionFormatChange(after, before ?? { name: after.name, attrs: {}, children: [], text: "" }, ctx.meta);
+}
+
+/** A section's properties less its references and change record: what a w:sectPrChange carries. */
+function sectionContents(sectPr: XmlElement | undefined): string {
+  return (sectPr?.children ?? []).filter((c) => !["headerReference", "footerReference", "sectPrChange"].includes(localName(c.name))).map((c) => serializeXml(c)).join("");
+}
+
+/**
+ * The document settings that change which header or footer a page shows:
+ * w:evenAndOddHeaders (even pages show the even-page parts) and
+ * w:mirrorMargins. No revision carries a setting, so the result keeps the
+ * revised document's and `onNote` says what that leaves wrong after a
+ * reject-all (even pages blank when the flag went on and no even-page part
+ * was there before).
+ */
+export function compareSettings(original: DocxDocument, merged: DocxDocument, ctx: Ctx): void {
+  for (const [flag, effect] of [
+    ["evenAndOddHeaders", "even pages show the even-page header and footer"],
+    ["mirrorMargins", "the inside and outside margins swap on even pages"],
+  ] as const) {
+    if (original[flag] === merged[flag]) continue;
+    ctx.note({
+      code: "settings",
+      detail: `the settings' w:${flag} was turned ${merged[flag] ? "on" : "off"} (${effect}); no revision carries a setting, so reject-all keeps it ${merged[flag] ? "on" : "off"}`,
+    });
+  }
+}
+
+/**
+ * Compare each paired header or footer part in place, or in a copy of the
+ * revised part that the last section alone references when the pair is
+ * `shared`. A part the last
+ * section has on one side alone is compared against nothing: one the
+ * revised document lost gets a new part in the result, referenced from the
+ * last section, with the original's content struck; one it gained has its
+ * content marked inserted. A sectPrChange cannot carry the reference
+ * itself, so the review that removes the content leaves an empty part, and
+ * `onNote` says so.
+ */
+export function compareHeadersFooters(original: DocxDocument, merged: DocxDocument, pairs: HeaderFooterPair[], ctx: Ctx): void {
+  const sectPr = child(child(merged.docRoot, "body"), "sectPr");
+  // The copies first: the part a copy is taken from may be compared in place after.
+  const ordered = [...pairs.filter((p) => p.shared), ...pairs.filter((p) => !p.shared)];
+  for (const pair of ordered) {
+    const { kind, type, from, shared } = pair;
+    let into = pair.into;
+    const oRoot = from === null ? null : original.headerFooterRoot(from);
+    let mRoot = into === null ? null : merged.headerFooterRoot(into);
+    if (shared && into !== null && mRoot) {
+      // The last section's own copy of the part it shares: the other
+      // section's part is untouched by the change the copy takes.
+      if (!sectPr) continue;
+      const reference = kind === "header" ? "headerReference" : "footerReference";
+      sectPr.children = sectPr.children.filter((c) => localName(c.name) !== reference || (c.attrs["w:type"] ?? "default") !== type);
+      into = merged.addHfPart(kind, type, sectPr);
+      const copy = merged.headerFooterRoot(into) as XmlElement;
+      copy.children = mRoot.children.map(cloneXml);
+      mRoot = copy;
+    }
+    const name = `the last section's ${type === "default" ? "" : `${type}-page `}${kind}`;
+    if (from !== null && into !== null) {
+      if (oRoot && mRoot) compareContainer(oRoot, mRoot, { ...ctx, scope: { from, into }, container: into });
+    } else if (from !== null) {
+      if (!oRoot || !sectPr) continue;
+      const target = merged.addHfPart(kind, type, sectPr);
+      mRoot = merged.headerFooterRoot(target) as XmlElement;
+      mRoot.children = [];
+      compareContainer(oRoot, mRoot, { ...ctx, scope: { from, into: target }, container: target });
+      ctx.note({ code: "header-footer-reference", detail: `${name} was removed; its reference is not a revision, so accept-all leaves the ${kind} empty` });
+    } else if (mRoot && into !== null) {
+      compareContainer({ ...mRoot, children: [] }, mRoot, { ...ctx, scope: { from: null, into }, container: into });
+      ctx.note({ code: "header-footer-reference", detail: `${name} was added; its reference is not a revision, so reject-all leaves the ${kind} empty` });
+    }
+  }
+}
+
+/**
+ * A footnotes or endnotes part, as compareNotes and
+ * copyNotesForStruckReferences read and change it. compareDocuments reads it
+ * from the document's tree (treeNotes); a caller holding the notes elsewhere
+ * can answer from there.
+ */
+export interface NotesPart {
+  /** The note with this id that holds content (no w:type): the last one, when ids repeat. */
+  content(id: string): XmlElement | undefined;
+  /** What two equal notes share: normalizeText of the content note's paragraphText. */
+  key(id: string): Key;
+  /** The part's first note with this id, of any type. */
+  first(id: string): XmlElement | undefined;
+  /** Keep the changes made to a content note. A tree's note is changed in place. */
+  update(id: string, note: XmlElement): void;
+  /** Add a note at the end of the part. */
+  append(note: XmlElement): void;
+  /** One more than the highest id of any child of the part; at least 1. */
+  nextId(): number;
+}
+
+/** The notes part in a document's tree, or null when it has none (and `create` is false). */
+function treeNotes(kind: "footnote" | "endnote", doc: DocxDocument, create = false): NotesPart | null {
+  const root = kind === "footnote" ? doc.footnotesTree(create) : doc.endnotesTree(create);
+  if (!root) return null;
+  const byId = new Map(
+    root.children.filter((c) => localName(c.name) === kind && !c.attrs["w:type"]).map((c) => [c.attrs["w:id"], c] as const),
+  );
+  return {
+    content: (id) => byId.get(id),
+    key: (id) => normalizeText(paragraphText(byId.get(id) as XmlElement)),
+    first: (id) => root.children.find((c) => localName(c.name) === kind && c.attrs["w:id"] === id),
+    update: () => {},
+    append: (note) => root.children.push(note),
+    nextId: () => {
+      let next = 1;
+      for (const c of root.children) next = Math.max(next, 1 + (Number(c.attrs["w:id"]) || 0));
+      return next;
+    },
+  };
 }
 
 /**
@@ -485,54 +612,59 @@ function pairHeadersFooters(original: DocxDocument, merged: DocxDocument, lean?:
  * compared inside. A note only the revised document has gets its content
  * marked inserted; one only the original had is copied into the result
  * under a fresh id with its content struck, and struck body text pointing
- * at it is re-pointed (adoptFromOriginal, through ctx.noteIds).
+ * at it is re-pointed (adoptFromOriginal, through ctx.noteIds). `refs` gives
+ * each side's reference ids that are not in its tree, in order, ahead of
+ * those that are; `parts` gives each side's notes part when it is not in
+ * the tree.
  */
-function compareNotes(kind: "footnote" | "endnote", original: DocxDocument, merged: DocxDocument, ctx: Ctx, lean?: LeanBodies): void {
-  const tree = (doc: DocxDocument, create = false): XmlElement | null =>
-    kind === "footnote" ? doc.footnotesTree(create) : doc.endnotesTree(create);
-  const oRoot = tree(original);
-  const mRoot = tree(merged);
-  if (!oRoot && !mRoot) return;
+export function compareNotes(
+  kind: "footnote" | "endnote",
+  original: DocxDocument,
+  merged: DocxDocument,
+  ctx: Ctx,
+  refs?: { original: string[]; merged: string[] },
+  parts?: { original: NotesPart | null; merged: NotesPart | null },
+): void {
+  const oPart = parts ? parts.original : treeNotes(kind, original);
+  let mPart = parts ? parts.merged : treeNotes(kind, merged);
+  if (!oPart && !mPart) return;
   const refName = `${kind}Reference`;
-  const inOrder = (doc: DocxDocument, root: XmlElement | null): XmlElement[] => {
-    if (!root) return [];
-    const byId = new Map(
-      root.children.filter((c) => localName(c.name) === kind && !c.attrs["w:type"]).map((c) => [c.attrs["w:id"], c] as const),
-    );
-    const out: XmlElement[] = [];
+  const inOrder = (doc: DocxDocument, part: NotesPart | null): string[] => {
+    if (!part) return [];
+    const out: string[] = [];
     const seen = new Set<string>();
     const take = (id: string): void => {
-      const note = byId.get(id);
-      if (note && !seen.has(id)) {
+      if (part.content(id) && !seen.has(id)) {
         seen.add(id);
-        out.push(note);
+        out.push(id);
       }
     };
     const walk = (e: XmlElement): void => {
       if (localName(e.name) === refName) take(e.attrs["w:id"]);
       for (const c of e.children) walk(c);
     };
-    // A deferred body's references were read from its blocks, in order.
-    if (lean) for (const id of (doc === original ? lean.original : lean.merged).noteRefs[kind]) take(id);
+    for (const id of (doc === original ? refs?.original : refs?.merged) ?? []) take(id);
     walk(doc.docRoot);
     return out;
   };
-  const oNotes = inOrder(original, oRoot);
-  const rNotes = inOrder(merged, mRoot);
-  const text = (n: XmlElement): string => normalizeText(paragraphText(n));
+  // Each side's content notes, by id, in reference order.
+  const oNotes = inOrder(original, oPart);
+  const rNotes = inOrder(merged, mPart);
+  const oKey = (i: number): Key => (oPart as NotesPart).key(oNotes[i]);
+  const rKey = (j: number): Key => (mPart as NotesPart).key(rNotes[j]);
   // A note with the same text on both sides is the same note wherever its
   // reference now sits: a note's place is its reference's, so moving the
   // paragraph that holds it must not unpair it. Equal texts pair first, in
   // reference order.
   const pairs: [number, number][] = [];
-  const waiting = new Map<string, number[]>();
-  rNotes.forEach((n, j) => {
-    const list = waiting.get(text(n));
+  const waiting = new Map<Key, number[]>();
+  rNotes.forEach((_, j) => {
+    const list = waiting.get(rKey(j));
     if (list) list.push(j);
-    else waiting.set(text(n), [j]);
+    else waiting.set(rKey(j), [j]);
   });
-  oNotes.forEach((n, i) => {
-    const j = waiting.get(text(n))?.shift();
+  oNotes.forEach((_, i) => {
+    const j = waiting.get(oKey(i))?.shift();
     if (j !== undefined) pairs.push([i, j]);
   });
   // The rest anchor in reference order, and a single leftover on each side of
@@ -543,9 +675,13 @@ function compareNotes(kind: "footnote" | "endnote", original: DocxDocument, merg
   const rRest = rNotes.map((_, j) => j).filter((j) => !exactR.has(j));
   let oAt = 0;
   let rAt = 0;
-  const rest = histogramMatch(oRest.map((i) => text(oNotes[i])), rRest.map((j) => text(rNotes[j])));
+  const rest = histogramMatch(oRest.map(oKey), rRest.map(rKey));
+  const byPosition = new Set<number>();
   for (const a of [...rest, { a: oRest.length, b: rRest.length }]) {
-    if (a.a - oAt === 1 && a.b - rAt === 1) pairs.push([oRest[oAt], rRest[rAt]]);
+    if (a.a - oAt === 1 && a.b - rAt === 1) {
+      pairs.push([oRest[oAt], rRest[rAt]]);
+      byPosition.add(pairs.length - 1);
+    }
     if (a.a < oRest.length && a.b < rRest.length) pairs.push([oRest[a.a], rRest[a.b]]);
     oAt = a.a + 1;
     rAt = a.b + 1;
@@ -554,33 +690,41 @@ function compareNotes(kind: "footnote" | "endnote", original: DocxDocument, merg
   const pairedO = new Set(pairs.map((p) => p[0]));
   const pairedR = new Set(pairs.map((p) => p[1]));
   let changed = false;
-  for (const [i, j] of pairs) {
-    ids.set(oNotes[i].attrs["w:id"], rNotes[j].attrs["w:id"]);
+  pairs.forEach(([i, j], k) => {
+    ids.set(oNotes[i], rNotes[j]);
     const before = ctx.meta.nextId;
     let touched = false;
-    compareContainer(oNotes[i], rNotes[j], { ...ctx, meta: { ...ctx.meta, nextId: () => ((touched = true), before()) } });
+    const note = (mPart as NotesPart).content(rNotes[j]) as XmlElement;
+    // A pair made by position alone may be two notes the body tells apart
+    // (one reference struck, another inserted): the revised content is kept
+    // for settleLeftoverNotes to put back.
+    if (byPosition.has(k)) ctx.leftoverNotes[kind].push({ original: oNotes[i], revised: rNotes[j], pristine: cloneXml(note) });
+    compareContainer((oPart as NotesPart).content(oNotes[i]) as XmlElement, note, { ...ctx, meta: { ...ctx.meta, nextId: () => ((touched = true), before()) }, container: `${kind} ${rNotes[j]}` });
+    (mPart as NotesPart).update(rNotes[j], note);
     changed ||= touched;
-  }
-  rNotes.forEach((note, j) => {
+  });
+  rNotes.forEach((id, j) => {
     if (pairedR.has(j)) return;
+    const note = (mPart as NotesPart).content(id) as XmlElement;
     for (const block of blockList(note)) if (localName(block.name) === "p") wrapContainerContent(block, "ins", ctx);
+    (mPart as NotesPart).update(id, note);
     changed = true;
   });
   const removed = oNotes.filter((_, i) => !pairedO.has(i));
   if (removed.length > 0) {
-    const root = tree(merged, true);
-    if (root) {
-      let next = 1 + Math.max(0, ...root.children.map((c) => Number(c.attrs["w:id"]) || 0));
-      for (const o of removed) {
-        const copy = cloneXml(o);
+    mPart ??= treeNotes(kind, merged, true);
+    if (mPart) {
+      let next = mPart.nextId();
+      for (const id of removed) {
+        const copy = cloneXml((oPart as NotesPart).content(id) as XmlElement);
         copy.attrs["w:id"] = String(next);
-        ids.set(o.attrs["w:id"], String(next++));
+        ids.set(id, String(next++));
         for (const block of blockList(copy)) {
           if (localName(block.name) !== "p") continue;
           adoptFromOriginal(block, { ...ctx, scope: { from: null, into: null } });
           wrapContainerContent(block, "del", ctx);
         }
-        root.children.push(copy);
+        mPart.append(copy);
       }
       changed = true;
     }
@@ -595,51 +739,141 @@ function compareNotes(kind: "footnote" | "endnote", original: DocxDocument, merg
  * a struck copy of its note instead, as Word gives one when it tracks the
  * deletion of a reference.
  */
-function giveStruckReferencesTheirOwnNotes(kind: "footnote" | "endnote", merged: DocxDocument, ctx: Ctx, body: XmlElement = merged.docRoot): void {
-  const root = kind === "footnote" ? merged.footnotesTree() : merged.endnotesTree();
-  if (!root) return;
-  const refName = `${kind}Reference`;
-  const refs = new Map<string, { ref: XmlElement; struck: boolean }[]>();
-  const walk = (e: XmlElement, struck: boolean): void => {
-    if (localName(e.name) === refName) {
-      const list = refs.get(e.attrs["w:id"]) ?? [];
-      list.push({ ref: e, struck });
-      refs.set(e.attrs["w:id"], list);
-    }
-    for (const c of e.children) walk(c, struck || localName(c.name) === "del" || rowDeleted(c));
-  };
-  // A deleted row records it in its trPr, and its cells (a nested table's
-  // too) may hold references with no w:del around them.
-  const rowDeleted = (tr: XmlElement): boolean =>
-    localName(tr.name) === "tr" && !!child(child(tr, "trPr"), "del");
-  walk(body, false);
-  let next = 1 + Math.max(0, ...root.children.map((c) => Number(c.attrs["w:id"]) || 0));
+function giveStruckReferencesTheirOwnNotes(kind: "footnote" | "endnote", merged: DocxDocument, ctx: Ctx): void {
+  const refs: NoteRef[] = [];
+  noteRefsIn(merged.docRoot, kind, false, false, refs);
+  for (const [i, id] of settleLeftoverNotes(kind, ctx.original, merged, ctx, refs)) refs[i].el.attrs["w:id"] = id;
+  for (const [i, id] of copyNotesForStruckReferences(kind, merged, ctx, refs)) refs[i].el.attrs["w:id"] = id;
+}
+
+/** A note reference, and whether a revision strikes or inserts it. */
+export interface NoteRef {
+  el: XmlElement;
+  struck: boolean;
+  inserted: boolean;
+}
+
+/** The `kind` note references inside `el`, in document order, onto `out`. */
+export function noteRefsIn(el: XmlElement, kind: "footnote" | "endnote", struck: boolean, inserted: boolean, out: NoteRef[]): void {
+  if (localName(el.name) === `${kind}Reference`) out.push({ el, struck, inserted });
+  // A deleted or inserted row records it in its trPr, and its cells (a
+  // nested table's too) may hold references with no w:del or w:ins around them.
+  const rowMarked = (tr: XmlElement, mark: "del" | "ins"): boolean => localName(tr.name) === "tr" && !!child(child(tr, "trPr"), mark);
+  for (const c of el.children) {
+    noteRefsIn(c, kind, struck || localName(c.name) === "del" || rowMarked(c, "del"), inserted || localName(c.name) === "ins" || rowMarked(c, "ins"), out);
+  }
+}
+
+/** A note pair compareNotes made by position: the ids on each side, and the revised note as it was. */
+export interface LeftoverNote {
+  original: string;
+  revised: string;
+  pristine: XmlElement;
+}
+
+/**
+ * The body's say on the note pairs compareNotes made by position alone.
+ * Each such pair carries the revised note's id. When the body struck that
+ * reference, the original's note was deleted: the struck reference gets a
+ * copy of the ORIGINAL's content, all struck, under a fresh id (the map
+ * gives the reference's index in `refs` and its new id). When the body
+ * inserted that reference, the revised note was added: it gets its own
+ * content back, all inserted. A reference the body kept was paired right,
+ * and its note keeps the compare.
+ */
+export function settleLeftoverNotes(
+  kind: "footnote" | "endnote",
+  original: DocxDocument,
+  merged: DocxDocument,
+  ctx: Ctx,
+  refs: readonly { el: { attrs: Record<string, string> }; struck: boolean; inserted: boolean }[],
+  parts?: { original: NotesPart | null; merged: NotesPart | null },
+): Map<number, string> {
+  const ids = new Map<number, string>();
+  const leftovers = ctx.leftoverNotes[kind];
+  if (leftovers.length === 0) return ids;
+  const oPart = parts ? parts.original : treeNotes(kind, original);
+  const mPart = parts ? parts.merged : treeNotes(kind, merged);
+  if (!oPart || !mPart) return ids;
+  let next = mPart.nextId();
   let changed = false;
-  for (const [id, list] of refs) {
-    if (list.length < 2) continue;
-    const note = root.children.find((c) => localName(c.name) === kind && c.attrs["w:id"] === id);
-    if (!note) continue;
-    // The live reference keeps the note; every struck one beyond it gets a copy.
-    const keep = list.find((r) => !r.struck) ?? list[0];
-    for (const r of list) {
-      if (r === keep || !r.struck) continue;
-      const copy = cloneXml(note);
+  for (const { original: o, revised: r, pristine } of leftovers) {
+    const struck = refs.map((ref, i) => i).filter((i) => refs[i].el.attrs["w:id"] === r && refs[i].struck);
+    if (struck.length > 0) {
+      const copy = cloneXml(oPart.content(o) as XmlElement);
       copy.attrs["w:id"] = String(next);
-      r.ref.attrs["w:id"] = String(next++);
-      for (const block of blockList(copy)) if (localName(block.name) === "p") wrapContainerContent(block, "del", ctx);
-      root.children.push(copy);
+      for (const i of struck) ids.set(i, String(next));
+      next++;
+      for (const block of blockList(copy)) {
+        if (localName(block.name) !== "p") continue;
+        adoptFromOriginal(block, { ...ctx, scope: { from: null, into: null } });
+        wrapContainerContent(block, "del", ctx);
+      }
+      mPart.append(copy);
+      changed = true;
+    }
+    if (refs.some((ref) => ref.el.attrs["w:id"] === r && ref.inserted)) {
+      // Changed in place: a tree's note is the live element.
+      const note = mPart.content(r) as XmlElement;
+      note.children = cloneXml(pristine).children;
+      for (const block of blockList(note)) if (localName(block.name) === "p") wrapContainerContent(block, "ins", ctx);
+      mPart.update(r, note);
       changed = true;
     }
   }
   if (changed) merged.markNotePartsChanged([kind === "footnote" ? "footnotes" : "endnotes"]);
+  return ids;
 }
 
-function blockList(container: XmlElement, ...skip: string[]): XmlElement[] {
+/**
+ * The note side of giveStruckReferencesTheirOwnNotes. `refs` are every
+ * `kind` reference in the body, in order. Each struck reference beyond the
+ * one that keeps its note gets a struck copy of the note; the result maps
+ * such a reference's index in `refs` to its copy's id.
+ */
+export function copyNotesForStruckReferences(
+  kind: "footnote" | "endnote",
+  merged: DocxDocument,
+  ctx: Ctx,
+  refs: readonly { el: { attrs: Record<string, string> }; struck: boolean }[],
+  part: NotesPart | null = treeNotes(kind, merged),
+): Map<number, string> {
+  const ids = new Map<number, string>();
+  if (!part) return ids;
+  const byId = new Map<string, number[]>();
+  refs.forEach((ref, i) => {
+    const list = byId.get(ref.el.attrs["w:id"]);
+    if (list) list.push(i);
+    else byId.set(ref.el.attrs["w:id"], [i]);
+  });
+  let next = part.nextId();
+  let changed = false;
+  for (const [id, list] of byId) {
+    if (list.length < 2) continue;
+    const note = part.first(id);
+    if (!note) continue;
+    // The live reference keeps the note; every struck one beyond it gets a copy.
+    const keep = list.find((i) => !refs[i].struck) ?? list[0];
+    for (const i of list) {
+      if (i === keep || !refs[i].struck) continue;
+      const copy = cloneXml(note);
+      copy.attrs["w:id"] = String(next);
+      ids.set(i, String(next++));
+      for (const block of blockList(copy)) if (localName(block.name) === "p") wrapContainerContent(block, "del", ctx);
+      part.append(copy);
+      changed = true;
+    }
+  }
+  if (changed) merged.markNotePartsChanged([kind === "footnote" ? "footnotes" : "endnotes"]);
+  return ids;
+}
+
+export function blockList(container: XmlElement, ...skip: string[]): XmlElement[] {
   return container.children.filter((c) => !skip.includes(localName(c.name)));
 }
 
 /** Say so when a part outside the body differs, rather than imply it matched. */
-function reportUncomparedParts(original: DocxDocument, revised: DocxDocument, ctx: Ctx): void {
+export function reportUncomparedParts(original: DocxDocument, revised: DocxDocument, ctx: Ctx): void {
   // Headers, footers and notes are compared (compareHeadersFooters,
   // compareNotes). Style and numbering DEFINITIONS are not: Word's compare
   // does not track them either, and their effect shows on the paragraphs.
@@ -707,7 +941,7 @@ function alignBlocks(oBlocks: XmlElement[], rBlocks: XmlElement[], ctx: Ctx): En
  * numbering, and the fingerprint carries both, so histogram's lowest-
  * occurrence rule has something to separate them by.
  */
-function blockFingerprint(el: XmlElement, doc: DocxDocument): string {
+export function blockFingerprint(el: XmlElement, doc: DocxDocument): string {
   const ln = localName(el.name);
   if (ln === "p") {
     const pPr = child(el, "pPr");
@@ -720,11 +954,16 @@ function blockFingerprint(el: XmlElement, doc: DocxDocument): string {
     const sect = sectionKey(el, doc);
     return `P\u0000${normalizeText(paragraphText(el))}\u0000${style}\u0000${numPr ? serializeXml(numPr) : ""}\u0000${jc}\u0000${sect}`;
   }
-  if (ln === "tbl") return `T\u0000${normalizeText(paragraphText(el))}`;
+  if (ln === "tbl") return tableFingerprint(paragraphText(el));
   return `X\u0000${serializeXml(el)}`;
 }
 
-interface Pairing {
+/** blockFingerprint of a table, from its paragraphText. */
+export function tableFingerprint(text: string): string {
+  return `T\u0000${normalizeText(text)}`;
+}
+
+export interface Pairing {
   kind: "pair" | "split" | "merge";
   o: number;
   r: number;
@@ -754,44 +993,108 @@ function emitGap(
   // opening the container, must pair something and diff it in place.
   const before = entries[entries.length - 1];
   const unanchored = (!before || !isParagraph(before.el)) && (rHi >= rBlocks.length || !isParagraph(rBlocks[rHi]));
-  const pairings = resolveGap(oBlocks, rBlocks, oLo, oHi, rLo, rHi, ctx, (oLo === 0 && rLo === 0) || unanchored);
+  const pairings = resolveGap(
+    treeSide(oBlocks, ctx.original, true, ctx),
+    treeSide(rBlocks, ctx.doc, false, ctx),
+    oLo,
+    oHi,
+    rLo,
+    rHi,
+    (oLo === 0 && rLo === 0) || unanchored,
+  );
+  for (const op of gapOps(pairings, oLo, oHi, rLo, rHi)) {
+    for (const entry of emitGapOp(op, (i) => oBlocks[i], (j) => rBlocks[j], ctx)) entries.push(entry);
+  }
+}
+
+/** One step of a gap's emission, in document order. */
+export type GapOp =
+  | { kind: "deleted"; o: number }
+  | { kind: "inserted"; r: number }
+  | Pairing;
+
+/** A gap's pairings as the steps that emit it, in document order. */
+export function* gapOps(pairings: readonly Pairing[], oLo: number, oHi: number, rLo: number, rHi: number): Generator<GapOp> {
   let oAt = oLo;
   let rAt = rLo;
   for (const pairing of [...pairings, { kind: "pair" as const, o: oHi, r: rHi, other: -1 }]) {
-    for (let i = oAt; i < pairing.o; i++) entries.push(emitDeleted(oBlocks[i], ctx));
-    for (let j = rAt; j < pairing.r; j++) entries.push(emitInserted(rBlocks[j], ctx));
-    oAt = pairing.o;
-    rAt = pairing.r;
-    if (pairing.o >= oHi || pairing.r >= rHi) break;
-    if (pairing.kind === "split") {
-      // One original paragraph became two. Their content already IS the
-      // original's, word for word and property for property, so there is no
-      // text revision to make — only the new pilcrow between them, which the
-      // mark pass records against the first paragraph.
-      alignParagraphProps(rBlocks[pairing.r], child(rBlocks[pairing.r], "pPr"), child(oBlocks[pairing.o], "pPr"), ctx);
-      entries.push({ el: rBlocks[pairing.r], cls: "kept" });
-      entries.push({ el: rBlocks[pairing.other], cls: "inserted" });
-      oAt = pairing.o + 1;
-      rAt = pairing.other + 1;
-    } else if (pairing.kind === "merge") {
-      // Two originals became one: both are emitted, and the pilcrow between
-      // them is struck. Their content is already what the revised paragraph
-      // holds, so there is no text revision to make.
-      const first = cloneXml(oBlocks[pairing.o]);
-      adoptFromOriginal(first, ctx);
-      alignParagraphProps(first, child(rBlocks[pairing.r], "pPr"), child(oBlocks[pairing.o], "pPr"), ctx);
-      entries.push({ el: first, cls: "kept" });
-      const second = cloneXml(oBlocks[pairing.other]);
-      adoptFromOriginal(second, ctx);
-      entries.push({ el: second, cls: "deleted" });
-      oAt = pairing.other + 1;
-      rAt = pairing.r + 1;
-    } else {
-      entries.push(emitMatched(oBlocks[pairing.o], rBlocks[pairing.r], ctx));
-      oAt = pairing.o + 1;
-      rAt = pairing.r + 1;
-    }
+    for (let i = oAt; i < pairing.o; i++) yield { kind: "deleted", o: i };
+    for (let j = rAt; j < pairing.r; j++) yield { kind: "inserted", r: j };
+    if (pairing.o >= oHi || pairing.r >= rHi) return;
+    yield pairing;
+    oAt = pairing.kind === "merge" ? pairing.other + 1 : pairing.o + 1;
+    rAt = pairing.kind === "split" ? pairing.other + 1 : pairing.r + 1;
   }
+}
+
+/** Emit one gap step: the entries it adds, given each side's blocks by index. */
+export function emitGapOp(op: GapOp, o: (i: number) => XmlElement, r: (j: number) => XmlElement, ctx: Ctx): Entry[] {
+  if (op.kind === "deleted") return [emitDeleted(o(op.o), ctx)];
+  if (op.kind === "inserted") return [emitInserted(r(op.r), ctx)];
+  if (op.kind === "split") {
+    // One original paragraph became two. Their content already IS the
+    // original's, word for word and property for property, so there is no
+    // text revision to make — only the new pilcrow between them, which the
+    // mark pass records against the first paragraph.
+    const kept = r(op.r);
+    alignParagraphProps(kept, child(kept, "pPr"), child(o(op.o), "pPr"), ctx);
+    return [
+      { el: kept, cls: "kept" },
+      { el: r(op.other), cls: "inserted" },
+    ];
+  }
+  if (op.kind === "merge") {
+    // Two originals became one: both are emitted, and the pilcrow between
+    // them is struck. Their content is already what the revised paragraph
+    // holds, so there is no text revision to make.
+    const first = cloneXml(o(op.o));
+    adoptFromOriginal(first, ctx);
+    alignParagraphProps(first, child(r(op.r), "pPr"), child(o(op.o), "pPr"), ctx);
+    const second = cloneXml(o(op.other));
+    adoptFromOriginal(second, ctx);
+    return [
+      { el: first, cls: "kept" },
+      { el: second, cls: "deleted" },
+    ];
+  }
+  return [emitMatched(o(op.o), r(op.r), ctx)];
+}
+
+/**
+ * One side of a gap, read by index: what resolveGap needs from each block.
+ * compareDocuments reads it from the tree; a caller holding blocks elsewhere
+ * can answer from there.
+ */
+export interface GapSide {
+  /** The block's local name: p, tbl, sdt, tr... */
+  kind(i: number): string;
+  /** paragraphText of the block. */
+  text(i: number): string;
+  /** sectionKey of the block, against its own document. */
+  section(i: number): string;
+  /** A table row's cell count. */
+  cells(i: number): number;
+  /** paragraphKeyParts of the block. */
+  keyParts(i: number): string[] | null;
+}
+
+/** A gap side over blocks in the tree. Its key parts are kept for the one gap that reads them. */
+function treeSide(els: XmlElement[], doc: DocxDocument, original: boolean, ctx: Ctx): GapSide {
+  const keys = new Map<number, string[] | null>();
+  return {
+    kind: (i) => localName(els[i].name),
+    text: (i) => paragraphText(els[i]),
+    section: (i) => sectionReferences(els[i], doc),
+    cells: (i) => els[i].children.filter((c) => localName(c.name) === "tc").length,
+    keyParts: (i) => {
+      let parts = keys.get(i);
+      if (parts === undefined) {
+        parts = paragraphKeyParts(els[i], original, ctx);
+        keys.set(i, parts);
+      }
+      return parts;
+    },
+  };
 }
 
 /** Gap size (original x revised blocks) past which pairing turns windowed. */
@@ -799,21 +1102,29 @@ const GAP_PAIR_CAP = 200 * 200;
 /** How far either side of its own relative position a block looks, windowed. */
 const GAP_WINDOW = 50;
 
-function resolveGap(
-  oBlocks: XmlElement[],
-  rBlocks: XmlElement[],
+export function resolveGap(
+  O: GapSide,
+  R: GapSide,
   oLo: number,
   oHi: number,
   rLo: number,
   rHi: number,
-  ctx: Ctx,
   needsAnchor = false,
 ): Pairing[] {
+  // One block on each side: paired when they are the same shape, as the
+  // single-leftover rule would pair them, or else when scoring would.
+  // Settled first, so two long tables are not tokenized to be scored.
+  if (oHi - oLo === 1 && rHi - rLo === 1) {
+    const pair =
+      sameShape(O, oLo, R, rLo) ||
+      (pairable(O, oLo, R, rLo) && (needsAnchor || similarity(O.text(oLo), R.text(rLo)) >= similarityFloor(O.text(oLo), R.text(rLo))));
+    return pair ? [{ kind: "pair", o: oLo, r: rLo, other: -1 }] : [];
+  }
+
   const out: Pairing[] = [];
   const oUsed = new Set<number>();
   const rUsed = new Set<number>();
 
-  const keys: KeyCache = new Map();
   // Splits and merges first: they are exact (the content keys concatenate),
   // and they are the shape a similarity pass would otherwise turn into
   // delete-one-insert-two, which reads as a rewrite of something nobody
@@ -856,7 +1167,7 @@ function resolveGap(
     const [jLo, jHi] = span(i);
     for (let j = jLo; j + 1 < jHi; j++) {
       if (oUsed.has(i) || rUsed.has(j) || rUsed.has(j + 1) || crosses(i, j)) continue;
-      if (concatMatches([oBlocks[i]], [rBlocks[j], rBlocks[j + 1]], ctx, keys)) {
+      if (concatMatches(O, [i], R, [j, j + 1])) {
         accept({ kind: "split", o: i, r: j, other: j + 1 });
         oUsed.add(i);
         rUsed.add(j);
@@ -868,7 +1179,7 @@ function resolveGap(
     const [jLo, jHi] = span(i);
     for (let j = jLo; j < jHi; j++) {
       if (oUsed.has(i) || oUsed.has(i + 1) || rUsed.has(j) || crosses(i, j)) continue;
-      if (concatMatches([oBlocks[i], oBlocks[i + 1]], [rBlocks[j]], ctx, keys)) {
+      if (concatMatches(O, [i, i + 1], R, [j])) {
         accept({ kind: "merge", o: i, r: j, other: i + 1 });
         oUsed.add(i);
         oUsed.add(i + 1);
@@ -878,28 +1189,32 @@ function resolveGap(
   }
 
   // Then similarity, best score first, over the gap's cross-product only.
-  const scored: { o: number; r: number; score: number }[] = [];
+  // The candidates are three columns, not objects: a windowed gap holds up
+  // to 2 × GAP_WINDOW of them per original block, and a long rewritten list
+  // held millions.
+  const scored = new Candidates();
   for (let i = oLo; i < oHi; i++) {
     if (oUsed.has(i)) continue;
     const [jLo, jHi] = span(i);
     for (let j = jLo; j < jHi; j++) {
       if (rUsed.has(j)) continue;
-      if (!pairable(oBlocks[i], rBlocks[j], ctx)) continue;
-      const a = paragraphText(oBlocks[i]);
-      const b = paragraphText(rBlocks[j]);
+      if (!pairable(O, i, R, j)) continue;
+      const a = O.text(i);
+      const b = R.text(j);
       const score = similarity(a, b);
-      if (score >= similarityFloor(a, b)) scored.push({ o: i, r: j, score });
+      if (score >= similarityFloor(a, b)) scored.push(i, j, score);
     }
   }
-  scored.sort((x, y) => y.score - x.score || x.o - y.o);
-  for (const cand of scored) {
-    if (oUsed.has(cand.o) || rUsed.has(cand.r)) continue;
+  for (const k of scored.byScore()) {
+    const o = scored.o[k];
+    const r = scored.r[k];
+    if (oUsed.has(o) || rUsed.has(r)) continue;
     // Pairings must stay monotone: a crossing pair would put a deletion after
     // the insertion that replaced it and read as two unrelated edits.
-    if (crosses(cand.o, cand.r)) continue;
-    accept({ kind: "pair", o: cand.o, r: cand.r, other: -1 });
-    oUsed.add(cand.o);
-    rUsed.add(cand.r);
+    if (crosses(o, r)) continue;
+    accept({ kind: "pair", o, r, other: -1 });
+    oUsed.add(o);
+    rUsed.add(r);
   }
 
   // A slot between two settled pairings (or a gap's ends) that holds exactly
@@ -919,7 +1234,7 @@ function resolveGap(
     const rs: number[] = [];
     for (let i = oFrom; i < p.o; i++) if (!oUsed.has(i)) os.push(i);
     for (let j = rFrom; j < p.r; j++) if (!rUsed.has(j)) rs.push(j);
-    if (os.length === 1 && rs.length === 1 && sameShape(oBlocks[os[0]], rBlocks[rs[0]], ctx)) {
+    if (os.length === 1 && rs.length === 1 && sameShape(O, os[0], R, rs[0])) {
       accept({ kind: "pair", o: os[0], r: rs[0], other: -1 });
       oUsed.add(os[0]);
       rUsed.add(rs[0]);
@@ -943,13 +1258,46 @@ function resolveGap(
     for (let i = oLo; i < oHi && out.length === 0; i++) {
       if (oUsed.has(i)) continue;
       for (let j = rLo; j < rHi; j++) {
-        if (rUsed.has(j) || !pairable(oBlocks[i], rBlocks[j], ctx)) continue;
+        if (rUsed.has(j) || !pairable(O, i, R, j)) continue;
         accept({ kind: "pair", o: i, r: j, other: -1 });
         break;
       }
     }
   }
   return out.sort((a, b) => a.o - b.o);
+}
+
+/** The scored pairs of a gap, as three columns. */
+class Candidates {
+  o = new Int32Array(1024);
+  r = new Int32Array(1024);
+  score = new Float64Array(1024);
+  n = 0;
+
+  push(o: number, r: number, score: number): void {
+    if (this.n === this.o.length) {
+      const o2 = new Int32Array(this.n * 2);
+      o2.set(this.o);
+      this.o = o2;
+      const r2 = new Int32Array(this.n * 2);
+      r2.set(this.r);
+      this.r = r2;
+      const score2 = new Float64Array(this.n * 2);
+      score2.set(this.score);
+      this.score = score2;
+    }
+    this.o[this.n] = o;
+    this.r[this.n] = r;
+    this.score[this.n] = score;
+    this.n++;
+  }
+
+  /** The candidates' indexes, best score first, then by original block, then as pushed. */
+  byScore(): Uint32Array {
+    const order = new Uint32Array(this.n);
+    for (let k = 0; k < this.n; k++) order[k] = k;
+    return order.sort((x, y) => this.score[y] - this.score[x] || this.o[x] - this.o[y] || x - y);
+  }
 }
 
 /**
@@ -962,32 +1310,48 @@ function resolveGap(
  * anchored to the H720 one, and its header went missing). A changed break
  * shows as struck and reinserted, which reviews back to either side.
  */
-function pairable(a: XmlElement, b: XmlElement, ctx: Ctx): boolean {
-  if (localName(a.name) !== localName(b.name)) return false;
-  if (!isParagraph(a)) return true;
-  return sectionKey(a, ctx.original) === sectionKey(b, ctx.doc);
+function pairable(O: GapSide, i: number, R: GapSide, j: number): boolean {
+  if (O.kind(i) !== R.kind(j)) return false;
+  if (O.kind(i) !== "p") return true;
+  return O.section(i) === R.section(j);
 }
 
 /**
  * The section a paragraph ends, as its w:sectPr with each relationship id
- * replaced by the part it points to, so the two documents' ids compare; "" for
- * a paragraph that ends no section.
+ * replaced by the part it points to, so the two documents' ids compare; ""
+ * for a paragraph that ends no section. The anchor fingerprint holds it
+ * whole, so empty break paragraphs of different sections never anchor to
+ * one another.
  */
-function sectionKey(el: XmlElement, doc: DocxDocument): string {
+export function sectionKey(el: XmlElement, doc: DocxDocument): string {
   const sectPr = child(child(el, "pPr"), "sectPr");
   if (!sectPr) return "";
   return serializeXml(sectPr).replace(/r:id="([^"]*)"/g, (_, id: string) => `r:id="${doc.documentRels.get(id)?.target ?? id}"`);
 }
 
 /**
+ * The header and footer references of the section a paragraph ends, as
+ * sectionKey writes them; "" for a paragraph that ends no section. What
+ * two break paragraphs in a gap must share to pair: a break whose page
+ * setup changed pairs, and alignParagraphProps records the change as a
+ * w:sectPrChange, while a reference change is no revision, so a break
+ * whose references changed is struck and reinserted whole.
+ */
+export function sectionReferences(el: XmlElement, doc: DocxDocument): string {
+  const sectPr = child(child(el, "pPr"), "sectPr");
+  if (!sectPr) return "";
+  const refs = sectPr.children.filter((c) => localName(c.name) === "headerReference" || localName(c.name) === "footerReference");
+  return `S${refs.map((c) => serializeXml(c)).join("")}`.replace(/r:id="([^"]*)"/g, (_, id: string) => `r:id="${doc.documentRels.get(id)?.target ?? id}"`);
+}
+
+/**
  * Two paragraphs, two tables, two block-level content controls (or custom XML
  * elements), or two table rows with the same number of cells.
  */
-function sameShape(a: XmlElement, b: XmlElement, ctx: Ctx): boolean {
-  if (isParagraph(a) && isParagraph(b)) return pairable(a, b, ctx);
-  if (localName(a.name) === localName(b.name) && ["tbl", "sdt", "customXml"].includes(localName(a.name))) return true;
-  const cells = (tr: XmlElement) => tr.children.filter((c) => localName(c.name) === "tc").length;
-  return localName(a.name) === "tr" && localName(b.name) === "tr" && cells(a) === cells(b);
+function sameShape(O: GapSide, i: number, R: GapSide, j: number): boolean {
+  if (O.kind(i) === "p" && R.kind(j) === "p") return pairable(O, i, R, j);
+  if (O.kind(i) === R.kind(j) && ["tbl", "sdt", "customXml"].includes(O.kind(i))) return true;
+  return O.kind(i) === "tr" && R.kind(j) === "tr" && O.cells(i) === R.cells(j);
 }
 
 /**
@@ -1001,29 +1365,29 @@ function sameShape(a: XmlElement, b: XmlElement, ctx: Ctx): boolean {
  * id its note maps to: the original's through compareNotes' pairing (a removed
  * note's copy has an id no revised reference carries), the revised's as is.
  */
-function readOptions(ctx: Ctx, original: boolean): ReadOptions {
+export function readOptions(ctx: Ctx, original: boolean): ReadOptions {
   const noteKey = (ref: XmlElement): string => {
     const kind = localName(ref.name) === "footnoteReference" ? "footnote" : "endnote";
     const id = ref.attrs["w:id"];
     return original ? `${ctx.noteIds[kind].get(id) ?? `original ${id}`}` : id;
   };
-  return { whitespace: ctx.whitespace, noteKey };
+  // A reference whose comment pairs with none keys on its id, as before.
+  const keys = original ? ctx.commentKeys.original : ctx.commentKeys.revised;
+  const commentKey = (ref: XmlElement): string => keys.get(ref.attrs["w:id"]) ?? `id ${ref.attrs["w:id"]}`;
+  return { whitespace: ctx.whitespace, noteKey, commentKey };
 }
 
-function concatMatches(oEls: XmlElement[], rEls: XmlElement[], ctx: Ctx, keys: KeyCache): boolean {
-  const a = concatKey(oEls, true, ctx, keys);
+function concatMatches(O: GapSide, oAt: number[], R: GapSide, rAt: number[]): boolean {
+  const a = concatKey(O, oAt);
   if (!a) return false;
-  const b = concatKey(rEls, false, ctx, keys);
+  const b = concatKey(R, rAt);
   return !!b && a.length === b.length && a.every((part, i) => part === b[i]);
 }
 
-/** Split/merge key parts per paragraph, kept for the one gap that tries them. */
-type KeyCache = Map<XmlElement, string[] | null>;
-
-function concatKey(els: XmlElement[], original: boolean, ctx: Ctx, keys: KeyCache): string[] | null {
+function concatKey(side: GapSide, at: number[]): string[] | null {
   const out: string[] = [];
-  for (const el of els) {
-    const parts = paragraphKeyParts(el, original, ctx, keys);
+  for (const i of at) {
+    const parts = side.keyParts(i);
     if (!parts) return null;
     for (const part of parts) out.push(part);
   }
@@ -1032,15 +1396,13 @@ function concatKey(els: XmlElement[], original: boolean, ctx: Ctx, keys: KeyCach
 
 /**
  * One paragraph's tokens with their run properties and containers, or null
- * when it cannot take part in a split or merge. Read once per gap: the
- * split and merge passes try every nearby pair, and re-reading both
+ * when it cannot take part in a split or merge. A gap side reads it once per
+ * gap: the split and merge passes try every nearby pair, and re-reading both
  * paragraphs for each try was half the time of a long rewritten document
  * (the Yiddish novel, 90% of paragraphs edited: 3.4 of 6.9 s). Kept for one
  * gap only, so a long document's keys are not all alive at once.
  */
-function paragraphKeyParts(el: XmlElement, original: boolean, ctx: Ctx, keys: KeyCache): string[] | null {
-  const cached = keys.get(el);
-  if (cached !== undefined) return cached;
+export function paragraphKeyParts(el: XmlElement, original: boolean, ctx: Ctx): string[] | null {
   let parts: string[] | null = null;
   // A section break is no split or merge: its mark is the break, and the
   // join a review makes would move it (wild-gatech with blocks moved: an
@@ -1054,7 +1416,6 @@ function paragraphKeyParts(el: XmlElement, original: boolean, ctx: Ctx, keys: Ke
       });
     }
   }
-  keys.set(el, parts);
   return parts;
 }
 
@@ -1066,7 +1427,7 @@ function paragraphKeyParts(el: XmlElement, original: boolean, ctx: Ctx, keys: Ke
  * A matched pair. Both sides are always the same kind of block: fingerprints
  * are namespaced by kind, and the gap pass refuses to pair across kinds.
  */
-function emitMatched(oEl: XmlElement, rEl: XmlElement, ctx: Ctx): Entry {
+export function emitMatched(oEl: XmlElement, rEl: XmlElement, ctx: Ctx): Entry {
   const ln = localName(oEl.name);
   if (ln === "p") comparePair(oEl, rEl, ctx);
   else if (ln === "tbl") compareTable(oEl, rEl, ctx);
@@ -1103,7 +1464,7 @@ const REL_ATTRS = ["id", "embed", "link", "pict", "dm", "lo", "qs", "cs"];
  * frame. Only a part the original does not actually carry is dropped and
  * reported, rather than left dangling.
  */
-function adoptFromOriginal(root: XmlElement, ctx: Ctx): void {
+export function adoptFromOriginal(root: XmlElement, ctx: Ctx): void {
   const mine = ctx.doc.relationshipsOf(ctx.scope.into);
   const theirs = ctx.original.relationshipsOf(ctx.scope.from);
   const remapped = new Map<string, string | null>();
@@ -1115,13 +1476,19 @@ function adoptFromOriginal(root: XmlElement, ctx: Ctx): void {
       const to = ctx.noteIds[ln === "footnoteReference" ? "footnote" : "endnote"].get(el.attrs["w:id"]);
       if (to !== undefined) el.attrs["w:id"] = to;
     }
+    if (ln === "commentReference" || ln === "commentRangeStart" || ln === "commentRangeEnd") {
+      el.attrs["w:id"] = adoptComment(el.attrs["w:id"], ctx);
+    }
     for (const key of Object.keys(el.attrs)) {
       if (!key.startsWith("r:") || !REL_ATTRS.includes(localName(key))) continue;
       const id = el.attrs[key];
       const source = theirs.get(id);
       if (!source) continue;
+      // The same relationship to the same part: nothing to adopt. The same
+      // part name with other bytes is another part (a SmartArt diagram's
+      // data with a word changed), and reject-all needs the original's.
       const here = mine.get(id);
-      if (here && here.target === source.target && here.type === source.type) continue;
+      if (here && here.target === source.target && here.type === source.type && samePart(source.target, ctx)) continue;
       let replacement = remapped.get(id);
       if (replacement === undefined) {
         replacement = source.external
@@ -1143,14 +1510,83 @@ function adoptFromOriginal(root: XmlElement, ctx: Ctx): void {
   walk(root);
 }
 
-function emitDeleted(el: XmlElement, ctx: Ctx): Entry {
+/**
+ * True when the result and the original hold the same bytes at `target`. Only
+ * an XML part (a SmartArt diagram's data, a chart) is read; a binary part
+ * under one name is taken as the same, as it always was.
+ */
+function samePart(target: string, ctx: Ctx): boolean {
+  if (!target.endsWith(".xml")) return true;
+  const mine = ctx.doc.pkg.binary(target);
+  const theirs = ctx.original.pkg.binary(target);
+  return !!mine && !!theirs && mine.length === theirs.length && mine.every((b, i) => b === theirs[i]);
+}
+
+/**
+ * Whether `el` refers to a part the two documents both hold under one name
+ * with different contents: a SmartArt diagram with a word changed leaves its
+ * paragraph's XML as it was and changes only the diagram's data part.
+ */
+export function refersToChangedPart(el: XmlElement, ctx: Ctx): boolean {
+  const mine = ctx.doc.relationshipsOf(ctx.scope.into);
+  const theirs = ctx.original.relationshipsOf(ctx.scope.from);
+  // A section's header and footer parts are compared on their own.
+  const walk = (e: XmlElement): boolean =>
+    localName(e.name) !== "sectPr" &&
+    (Object.keys(e.attrs).some((key) => {
+      if (!key.startsWith("r:") || !REL_ATTRS.includes(localName(key))) return false;
+      const source = theirs.get(e.attrs[key]);
+      const here = mine.get(e.attrs[key]);
+      return !!source && !!here && !source.external && source.target === here.target && !samePart(source.target, ctx);
+    }) ||
+      e.children.some(walk));
+  return walk(el);
+}
+
+/**
+ * The result's id for the original's comment `id`, which struck content
+ * refers to: the id itself when the result holds that comment unchanged,
+ * else a copy of the comment under a fresh id. Without the copy, reject-all
+ * brought a removed comment's reference back pointing at nothing
+ * (parity-comments with a comment removed).
+ */
+function adoptComment(id: string, ctx: Ctx): string {
+  const known = ctx.commentIds.get(id);
+  if (known !== undefined) return known;
+  // The same comment, numbered otherwise in the revised document: the result holds it.
+  const renumbered = ctx.commentKeys.renumbered.get(id);
+  if (renumbered !== undefined) {
+    ctx.commentIds.set(id, renumbered);
+    return renumbered;
+  }
+  const find = (root: XmlElement | null): XmlElement | undefined =>
+    root?.children.find((c) => localName(c.name) === "comment" && c.attrs["w:id"] === id);
+  const theirs = find(ctx.original.commentsTree());
+  const mine = find(ctx.doc.commentsTree());
+  let to = id;
+  if (theirs && !(mine && sameXml(theirs, mine))) {
+    const root = ctx.doc.commentsTree(true) as XmlElement;
+    let next = 0;
+    for (const c of root.children) next = Math.max(next, 1 + (Number(c.attrs["w:id"]) || 0));
+    const copy = cloneXml(theirs);
+    copy.attrs["w:id"] = String(next);
+    root.children.push(copy);
+    ctx.doc.markCommentsChanged();
+    to = String(next);
+    ctx.commentCopies.add(to);
+  }
+  ctx.commentIds.set(id, to);
+  return to;
+}
+
+export function emitDeleted(el: XmlElement, ctx: Ctx): Entry {
   const clone = cloneXml(el);
   adoptFromOriginal(clone, ctx);
   markWholeBlock(clone, "del", ctx);
   return { el: clone, cls: "deleted" };
 }
 
-function emitInserted(el: XmlElement, ctx: Ctx): Entry {
+export function emitInserted(el: XmlElement, ctx: Ctx): Entry {
   markWholeBlock(el, "ins", ctx);
   return { el, cls: "inserted" };
 }
@@ -1198,14 +1634,22 @@ function wrapRowContent(row: XmlElement, kind: "ins" | "del", ctx: Ctx): void {
  * w:ins inside it — so a container child that holds runs of its own is
  * recursed into rather than wrapped, which is exactly what Word writes.
  */
-function wrapContainerContent(container: XmlElement, kind: "ins" | "del", ctx: Ctx): void {
+export function wrapContainerContent(container: XmlElement, kind: "ins" | "del", ctx: Ctx): void {
   // Run containers the schema lets a revision sit INSIDE (a simple field's
   // result runs among them), as opposed to an inline content control or a
   // run-level customXml, which a revision may wrap whole. Left plain, a removed
   // paragraph's checkbox controls ("☒ ☐") survived accept-all and joined the
   // paragraph before (probe2-form-checkboxes).
   const NESTED = ["hyperlink", "smartTag", "dir", "bdo", "fldSimple"];
-  const WRAPPABLE = ["r", "sdt", "customXml"];
+  // An equation goes whole: a w:ins or w:del may hold m:oMath and
+  // m:oMathPara (EG_MathContent, through EG_RunLevelElements). Left plain,
+  // a struck paragraph's equation survived accept-all beside the inserted
+  // one, so the result showed it twice (parity-math2).
+  // A comment's range markers go with the words they mark (EG_RunLevelElements
+  // sits inside a w:ins or w:del): a review that takes the words takes the
+  // range, and a comment the revised document holds on other words keeps
+  // its own, inserted range there.
+  const WRAPPABLE = ["r", "sdt", "customXml", "oMath", "oMathPara", "commentRangeStart", "commentRangeEnd"];
   const out: XmlElement[] = [];
   let group: XmlElement[] = [];
   const flush = (): void => {
@@ -1234,20 +1678,54 @@ function wrapContainerContent(container: XmlElement, kind: "ins" | "del", ctx: C
   container.children = out;
 }
 
+/**
+ * A comment both documents hold alike under `id`: the revised document's
+ * range is the comment's, wherever the words went. A copy adoptComment
+ * made is the original's, however alike, so it never counts.
+ */
+function unchangedComment(id: string | undefined, ctx: Ctx): boolean {
+  if (id === undefined || ctx.commentCopies.has(id)) return false;
+  // A comment paired by its author, date and text under another id is the same comment.
+  if ([...ctx.commentKeys.renumbered.values()].includes(id)) return true;
+  const find = (root: XmlElement | null): XmlElement | undefined => root?.children.find((c) => localName(c.name) === "comment" && c.attrs["w:id"] === id);
+  const theirs = find(ctx.original.commentsTree());
+  const mine = find(ctx.doc.commentsTree());
+  return !!theirs && !!mine && sameXml(theirs, mine);
+}
+
+/** The comment a range marker, or a run holding only a reference, belongs to. */
+function commentPieceId(el: XmlElement): string | undefined {
+  const ln = localName(el.name);
+  if (isCommentMarker(ln)) return el.attrs["w:id"];
+  if (ln !== "r") return undefined;
+  const reference = child(el, "commentReference");
+  return reference && el.children.every((c) => c === reference || localName(c.name) === "rPr") ? reference.attrs["w:id"] : undefined;
+}
+
 // ---------------------------------------------------------------------------
 // Paragraph pair
 // ---------------------------------------------------------------------------
 
 /** Diff one matched paragraph pair, mutating the revised element in place. */
 function comparePair(oEl: XmlElement, rEl: XmlElement, ctx: Ctx): void {
-  if (sameXml(oEl, rEl)) return;
+  const partChanged = refersToChangedPart(oEl, ctx);
+  if (!partChanged && sameXml(oEl, rEl)) return;
+
+  // A field written whole (w:fldSimple) on one side and in runs (w:fldChar,
+  // w:instrText) on the other is the same field to a reader: both are read
+  // in runs. The original is only read, so its runs are a copy.
+  if ((has(oEl, "fldSimple") && has(rEl, "fldChar")) || (has(rEl, "fldSimple") && has(oEl, "fldChar"))) {
+    oEl = cloneXml(oEl);
+    fieldsInRuns(oEl);
+    fieldsInRuns(rEl);
+  }
 
   if (ctx.formatting) alignParagraphProps(rEl, child(rEl, "pPr"), child(oEl, "pPr"), ctx);
 
   const oc = readParagraph(oEl, readOptions(ctx, true));
   const rc = readParagraph(rEl, readOptions(ctx, false));
-  if (!oc.inlineDiffable || !rc.inlineDiffable) {
-    if (oc.text !== rc.text || serializeXml(stripProps(oEl)) !== serializeXml(stripProps(rEl))) {
+  if (partChanged || !oc.inlineDiffable || !rc.inlineDiffable) {
+    if (partChanged || oc.text !== rc.text || serializeXml(stripProps(oEl)) !== serializeXml(stripProps(rEl))) {
       // Too structured to rebuild safely: strike the old content whole and
       // insert the new content whole, inside this one paragraph.
       const deleted = cloneXml(oEl);
@@ -1289,7 +1767,7 @@ function comparePair(oEl: XmlElement, rEl: XmlElement, ctx: Ctx): void {
   const counterpart = new Map<XmlElement, XmlElement>();
   for (const seg of segments) {
     if (seg.equal) {
-      for (const it of emitEqualSpan(oc.tokens, rc.tokens, seg, ctx, counterpart)) items.push({ ...it, kind: null });
+      for (const it of emitEqualSpan(oc.tokens, rc.tokens, seg, ctx, counterpart)) items.push({ ...it, kind: it.kind ?? null });
       continue;
     }
     if (seg.aEnd > seg.aStart) {
@@ -1304,6 +1782,8 @@ function comparePair(oEl: XmlElement, rEl: XmlElement, ctx: Ctx): void {
     }
   }
   for (const it of items) if (it.kind === "del") it.path = it.path.map((c) => counterpart.get(c) ?? c);
+  for (const el of oc.tail) if (isCommentMarker(localName(el.name))) items.push(struckMarker(el, ctx));
+  placeComments(items, ctx);
   for (const el of rc.tail) items.push({ el: cloneXml(el), path: [], kind: null });
   // Containers met in the original paragraph: any still in a path after the
   // mapping above has no revised counterpart and is carried across.
@@ -1312,6 +1792,80 @@ function comparePair(oEl: XmlElement, rEl: XmlElement, ctx: Ctx): void {
 }
 
 type Item = Placed & { kind: "ins" | "del" | null };
+
+/** An original comment marker as a struck item, its id adopted. */
+function struckMarker(el: XmlElement, ctx: Ctx): Item {
+  const copy = cloneXml(el);
+  adoptFromOriginal(copy, ctx);
+  return { el: copy, path: [], kind: "del" };
+}
+
+/**
+ * The comment markers of both sides, placed. The original's are struck
+ * items where the original had them: with the struck words (sliceItems)
+ * and ahead of kept words (emitEqualSpan), so each range starts and ends
+ * where it did; a struck reference run follows an end marker when the
+ * revised side kept the reference run, so the comment copy (adoptComment)
+ * is anchored. The revised document's markers are insertions, so a
+ * reject-all takes the range with the comment rather than leaving its end
+ * behind on kept words. A comment both documents hold alike, on words
+ * that pair (both sides' markers are in the paragraph), keeps one
+ * plain range around whatever the words became: the original's start
+ * (the earlier) when the revised start is in the paragraph, the revised
+ * end (the later) and reference; the other markers go. A range that opens
+ * or closes in another paragraph is left as it is: its other marker is
+ * placed there.
+ */
+function placeComments(items: Item[], ctx: Ctx): void {
+  const originalHere = new Set<string>();
+  const originalEnds = new Map<string, Item>();
+  const originalReferenced = new Set<string>();
+  const revisedHere = new Set<string>();
+  const revisedStarts = new Map<string, Item>();
+  for (const it of items) {
+    const id = commentPieceId(it.el);
+    if (id === undefined) continue;
+    const ln = localName(it.el.name);
+    if (it.kind === "del") {
+      originalHere.add(id);
+      if (ln === "commentRangeEnd") originalEnds.set(id, it);
+      else if (ln === "r") originalReferenced.add(id);
+    } else {
+      revisedHere.add(id);
+      if (ln === "commentRangeStart") revisedStarts.set(id, it);
+    }
+  }
+  const drop = new Set<Item>();
+  const after = new Map<Item, Item[]>();
+  for (const it of items) {
+    const id = commentPieceId(it.el);
+    if (id === undefined) continue;
+    const unchanged = originalHere.has(id) && revisedHere.has(id) && unchangedComment(id, ctx);
+    if (it.kind !== "del") {
+      it.kind = unchanged ? null : "ins";
+      continue;
+    }
+    if (!unchanged) continue;
+    const revisedStart = localName(it.el.name) === "commentRangeStart" ? revisedStarts.get(id) : undefined;
+    if (revisedStart) {
+      it.kind = null;
+      drop.add(revisedStart);
+    } else drop.add(it);
+  }
+  for (const [id, end] of originalEnds) {
+    if (drop.has(end) || originalReferenced.has(id)) continue;
+    const w = end.el.name.slice(0, -"commentRangeEnd".length);
+    const reference: XmlElement = { name: `${w}r`, attrs: {}, children: [{ name: `${w}commentReference`, attrs: { "w:id": id }, children: [], text: "" }], text: "" };
+    after.set(end, [{ el: reference, path: end.path, kind: "del" }]);
+  }
+  if (drop.size === 0 && after.size === 0) return;
+  const out: Item[] = [];
+  for (const it of items) {
+    if (drop.has(it)) continue;
+    out.push(it, ...(after.get(it) ?? []));
+  }
+  items.splice(0, items.length, ...out);
+}
 
 /** Containers a revision may wrap whole (run content in the schema). */
 const WRAPPABLE_CONTAINERS = new Set(["sdt", "customXml"]);
@@ -1399,13 +1953,13 @@ function emitEqualSpan(
   seg: Segment,
   ctx: Ctx,
   counterpart: Map<XmlElement, XmlElement>,
-): Placed[] {
+): (Placed & { kind?: "del" })[] {
   // Matched words are emitted from the REVISED runs, split wherever EITHER
   // side changes run, so each stretch compares with the original's
   // properties at exactly that place. A word can now span runs (see
   // readParagraph), and taking the formatting of only its first piece put the
   // colon's bold of "Purpose:" onto the plain space after it.
-  type Unit = { token: ContentToken; run: XmlElement; t?: XmlElement; text: string; atom?: XmlElement; oAtom?: XmlElement; was: XmlElement };
+  type Unit = { token: ContentToken; original: ContentToken; run: XmlElement; t?: XmlElement; text: string; atom?: XmlElement; oAtom?: XmlElement; was: XmlElement };
   const units: Unit[] = [];
   const pieceAt = (pieces: NonNullable<ContentToken["pieces"]>, offset: number) => {
     let base = 0;
@@ -1425,8 +1979,8 @@ function emitEqualSpan(
     if (r.atom || !r.pieces || !o.pieces || o.text !== r.text) {
       // An atom, or a word matched by key with different whitespace (the
       // whitespace option off): token by token, as one stretch.
-      if (r.atom) units.push({ token: r, run: r.run, text: "", atom: r.atom, oAtom: o.atom, was: o.run });
-      else for (const p of r.pieces ?? []) units.push({ token: r, run: p.run, t: p.t, text: p.text, was: o.run });
+      if (r.atom) units.push({ token: r, original: o, run: r.run, text: "", atom: r.atom, oAtom: o.atom, was: o.run });
+      else for (const p of r.pieces ?? []) units.push({ token: r, original: o, run: p.run, t: p.t, text: p.text, was: o.run });
       continue;
     }
     const cuts = new Set<number>([0, r.text.length]);
@@ -1440,11 +1994,11 @@ function emitEqualSpan(
       const to = sorted[c + 1];
       if (from === to) continue;
       const rp = pieceAt(r.pieces, from);
-      units.push({ token: r, run: rp.run, t: rp.t, text: r.text.slice(from, to), was: pieceAt(o.pieces, from).run });
+      units.push({ token: r, original: o, run: rp.run, t: rp.t, text: r.text.slice(from, to), was: pieceAt(o.pieces, from).run });
     }
   }
 
-  const out: Placed[] = [];
+  const out: (Placed & { kind?: "del" })[] = [];
   let open: { run: XmlElement; was: string; el: XmlElement; prev: XmlElement | undefined } | null = null;
   let text: { t: XmlElement; el: XmlElement } | null = null;
   const close = (): void => {
@@ -1454,9 +2008,12 @@ function emitEqualSpan(
   };
   let lastToken: ContentToken | null = null;
   for (const u of units) {
-    if (u.token !== lastToken && u.token.lead) {
+    if (u.token !== lastToken) {
       close();
-      out.push(...u.token.lead.map((el) => ({ el: cloneXml(el), path: u.token.path })));
+      // The original's comment markers ahead of the word, struck, so its
+      // comment's range starts and ends where it did (carryOriginalComments).
+      for (const el of u.original.lead ?? []) if (isCommentMarker(localName(el.name))) out.push({ el: struckMarker(el, ctx).el, path: u.token.path, kind: "del" });
+      if (u.token.lead) out.push(...u.token.lead.map((el) => ({ el: cloneXml(el), path: u.token.path })));
     }
     lastToken = u.token;
     const was = runPropsKey(u.was);
@@ -1608,16 +2165,19 @@ function words(tokens: readonly ContentToken[], from: number, to: number): numbe
 
 function compareTable(oTbl: XmlElement, rTbl: XmlElement, ctx: Ctx): void {
   if (sameXml(oTbl, rTbl)) return;
-  if (ctx.formatting) {
-    swapProps(rTbl, "tblPr", recordTableFormatChange, child(oTbl, "tblPr"), ctx);
-    alignTableGrid(oTbl, rTbl, ctx);
-  }
-
+  compareTableProps(oTbl, rTbl, ctx);
   compareRows(oTbl, rTbl, ctx);
 }
 
+/** A matched table pair's own properties and grid, before its rows are compared. */
+export function compareTableProps(oTbl: XmlElement, rTbl: XmlElement, ctx: Ctx): void {
+  if (!ctx.formatting) return;
+  swapProps(rTbl, "tblPr", recordTableFormatChange, child(oTbl, "tblPr"), ctx);
+  alignTableGrid(oTbl, rTbl, ctx);
+}
+
 /** Row-level children: rows, and content controls or custom XML holding rows. */
-const ROW_LEVEL = ["tr", "sdt", "customXml"];
+export const ROW_LEVEL = ["tr", "sdt", "customXml"];
 
 /**
  * Align and diff the rows of a table, or of a row-level content control (a
@@ -1635,7 +2195,14 @@ function compareRows(oParent: XmlElement, rParent: XmlElement, ctx: Ctx): void {
   for (const anchor of [...anchors, { a: oRows.length, b: rRows.length }]) {
     // Rows inside a gap pair up by similarity, exactly like paragraphs, so a
     // row whose one cell changed is an edited row and not a replaced one.
-    const pairings = resolveGap(oRows, rRows, oAt, anchor.a, rAt, anchor.b, ctx).filter((p) => p.kind === "pair");
+    const pairings = resolveGap(
+      treeSide(oRows, ctx.original, true, ctx),
+      treeSide(rRows, ctx.doc, false, ctx),
+      oAt,
+      anchor.a,
+      rAt,
+      anchor.b,
+    ).filter((p) => p.kind === "pair");
     let oi = oAt;
     let ri = rAt;
     for (const pairing of [...pairings, { kind: "pair" as const, o: anchor.a, r: anchor.b, other: -1 }]) {
@@ -1658,7 +2225,7 @@ function compareRows(oParent: XmlElement, rParent: XmlElement, ctx: Ctx): void {
   rParent.children = [...rParent.children.filter((c) => !ROW_LEVEL.includes(localName(c.name))), ...rows];
 }
 
-function rowFingerprint(tr: XmlElement): string {
+export function rowFingerprint(tr: XmlElement): string {
   if (localName(tr.name) !== "tr") return `X\u0000${serializeXml(tr)}`;
   const cells = tr.children.filter((c) => localName(c.name) === "tc");
   return `${cells.length}\u0000${normalizeText(paragraphText(tr))}`;
@@ -1671,8 +2238,10 @@ function rowsIn(el: XmlElement): XmlElement[] {
   return (inner?.children ?? []).filter((c) => ROW_LEVEL.includes(localName(c.name))).flatMap(rowsIn);
 }
 
-function deletedRow(el: XmlElement, ctx: Ctx): XmlElement {
+export function deletedRow(el: XmlElement, ctx: Ctx): XmlElement {
   const clone = cloneXml(el);
+  // The row's notes, comments and relationships are the original's (emitDeleted).
+  adoptFromOriginal(clone, ctx);
   for (const tr of rowsIn(clone)) {
     markRowRevision(tr, "del", ctx.meta);
     wrapRowContent(tr, "del", ctx);
@@ -1680,7 +2249,7 @@ function deletedRow(el: XmlElement, ctx: Ctx): XmlElement {
   return clone;
 }
 
-function insertedRow(el: XmlElement, ctx: Ctx): XmlElement {
+export function insertedRow(el: XmlElement, ctx: Ctx): XmlElement {
   for (const tr of rowsIn(el)) {
     markRowRevision(tr, "ins", ctx.meta);
     wrapRowContent(tr, "ins", ctx);
@@ -1689,7 +2258,7 @@ function insertedRow(el: XmlElement, ctx: Ctx): XmlElement {
 }
 
 /** A matched row pair, or — when the cell counts differ — two coarse rows. */
-function compareRow(oTr: XmlElement, rTr: XmlElement, ctx: Ctx): XmlElement[] {
+export function compareRow(oTr: XmlElement, rTr: XmlElement, ctx: Ctx): XmlElement[] {
   if (localName(oTr.name) !== "tr") {
     const inner = (el: XmlElement) => (localName(el.name) === "sdt" ? child(el, "sdtContent") : el);
     const o = inner(oTr);
@@ -1726,6 +2295,10 @@ function alignTableGrid(oTbl: XmlElement, rTbl: XmlElement, ctx: Ctx): void {
   recordTableGridChange(rTbl, ctx.meta);
   const record = rGrid.children[rGrid.children.length - 1];
   rGrid.children = [...live, record];
+  // The grid record is no revision of its own: it rides with the table's
+  // w:tblPrChange (counted, accepted and rejected with it), so a table whose
+  // properties did not change gets one that records them as they are.
+  if (!child(child(rTbl, "tblPr"), "tblPrChange")) recordTableFormatChange(rTbl, ctx.meta);
 }
 
 // ---------------------------------------------------------------------------
@@ -1743,12 +2316,20 @@ const PARA_KEPT = ["rPr", "sectPr"];
  * below: the paragraph a reviewer ends up with must wear the properties of
  * whichever document they chose, and only a pPrChange can hold both answers.
  */
-function alignParagraphProps(
+export function alignParagraphProps(
   pEl: XmlElement,
   live: XmlElement | undefined,
   previous: XmlElement | undefined,
   ctx: Ctx,
 ): void {
+  // The section the paragraph ends, when it is the paragraph's own: its page
+  // setup change is a w:sectPrChange, as the last section's is
+  // (compareLastSection); the references are left out of it.
+  const liveSect = child(live, "sectPr");
+  const prevSect = child(previous, "sectPr");
+  if (liveSect && prevSect && live === child(pEl, "pPr") && sectionContents(liveSect) !== sectionContents(prevSect)) {
+    recordSectionFormatChange(liveSect, prevSect, ctx.meta);
+  }
   const liveBase = baseChildren(live, PARA_KEPT);
   const prevBase = baseChildren(previous, PARA_KEPT);
   if (keyOf(liveBase) === keyOf(prevBase)) return;
@@ -1871,66 +2452,93 @@ function prefixOf(name: string): string {
  * same-class chain takes a w:pPrChange to carry the other document's answer.
  */
 function applyParagraphMarks(entries: Entry[], ctx: Ctx): void {
+  const infos = entries.map((e) => ({ cls: e.cls, paragraph: isParagraph(e.el), endsSection: endsSection(e.el), marker: MARKERS.includes(localName(e.el.name)) }));
+  paragraphMarkSteps(
+    infos.length,
+    (i) => infos[i],
+    (step) =>
+      applyMarkStep(
+        step,
+        (i) => entries[i],
+        (i, side) => (side === "revised" ? child(entries[i].el, "pPr") : originalProps(child(entries[i].el, "pPr"))),
+        ctx,
+      ),
+  );
+}
+
+/** What the mark pass needs to know of one entry. */
+export interface MarkInfo {
+  cls: BlockClass;
+  paragraph: boolean;
+  /** A paragraph that ends a section: its mark is the break. */
+  endsSection: boolean;
+  /** A range marker between blocks (a bookmark's end): a joined paragraph steps over it. */
+  marker: boolean;
+}
+
+/**
+ * One step of the mark pass: mark entry `at`'s pilcrow; let the head of a
+ * same-class chain wear either document's paragraph properties, the other
+ * one being its `follower`'s; or report a final mark that cannot be tracked.
+ */
+export type MarkStep =
+  | { kind: "glyph"; at: number; glyph: "ins" | "del" }
+  | { kind: "props"; at: number; follower: number }
+  | { kind: "untracked" };
+
+/** The mark pass over `n` entries, step by step, in the order applyParagraphMarks applies them. */
+export function paragraphMarkSteps(n: number, info: (i: number) => MarkInfo, step: (s: MarkStep) => void): void {
   let i = 0;
-  while (i < entries.length) {
-    if (entries[i].cls === "kept") {
+  while (i < n) {
+    if (info(i).cls === "kept") {
       i++;
       continue;
     }
     let end = i;
-    while (end + 1 < entries.length && entries[end + 1].cls !== "kept") end++;
-    markRun(entries, i, end, ctx);
+    while (end + 1 < n && info(end + 1).cls !== "kept") end++;
+    // Tables carry their own row revisions and no pilcrow, so the paragraphs
+    // between them are marked stretch by stretch: a stretch after a table has
+    // no paragraph before it to take a mark from, exactly like one opening the
+    // container, and marks its own (a paragraph removed right after a removed
+    // table used to get no mark at all, and survived accept-all empty).
+    let at = i;
+    while (at <= end) {
+      if (!info(at).paragraph) {
+        at++;
+        continue;
+      }
+      let last = at;
+      while (last + 1 <= end && info(last + 1).paragraph) last++;
+      paragraphRunSteps(n, info, at, last, step);
+      at = last + 1;
+    }
     i = end + 1;
   }
 }
 
-function markRun(entries: Entry[], start: number, end: number, ctx: Ctx): void {
-  // Tables carry their own row revisions and no pilcrow, so the paragraphs
-  // between them are marked stretch by stretch: a stretch after a table has
-  // no paragraph before it to take a mark from, exactly like one opening the
-  // container, and marks its own (a paragraph removed right after a removed
-  // table used to get no mark at all, and survived accept-all empty).
-  let at = start;
-  while (at <= end) {
-    if (!isParagraph(entries[at].el)) {
-      at++;
-      continue;
-    }
-    let last = at;
-    while (last + 1 <= end && isParagraph(entries[last + 1].el)) last++;
-    markParagraphRun(entries, at, last, ctx);
-    at = last + 1;
-  }
-}
-
-function markParagraphRun(entries: Entry[], start: number, end: number, ctx: Ctx): void {
+function paragraphRunSteps(n: number, info: (i: number) => MarkInfo, start: number, end: number, step: (s: MarkStep) => void): void {
   // Shifting moves each mark one paragraph up, and a section break lives in
   // its paragraph's mark: shifted, a kept break would be lent to the stretch
   // after it, and an added break would read as already there. So a stretch
   // next to or holding a break marks its own paragraphs.
-  const endsSection = (el: XmlElement): boolean => isParagraph(el) && !!child(child(el, "pPr"), "sectPr");
-  const before = start > 0 ? entries[start - 1].el : undefined;
-  const shifted =
-    !!before && isParagraph(before) && !endsSection(before) && !entries.slice(start, end + 1).some((e) => endsSection(e.el));
+  let shifted = start > 0 && info(start - 1).paragraph && !info(start - 1).endsSection;
+  for (let k = start; shifted && k <= end; k++) if (info(k).endsSection) shifted = false;
   if (shifted) {
-    for (let i = start; i <= end; i++) {
-      if (!isParagraph(entries[i].el) || !isParagraph(entries[i - 1].el)) continue;
-      markParagraphGlyph(entries[i - 1].el, glyphKind(entries[i].cls), ctx.meta);
+    for (let k = start; k <= end; k++) {
+      if (!info(k).paragraph || !info(k - 1).paragraph) continue;
+      step({ kind: "glyph", at: k - 1, glyph: glyphKind(info(k).cls) });
     }
     return;
   }
 
-  const hasFollower = end + 1 < entries.length;
-  for (let i = start; i <= end; i++) {
-    if (!isParagraph(entries[i].el)) continue;
-    if (i === end && !hasFollower) {
-      ctx.note({
-        code: "no-common-paragraph",
-        detail: "the documents share no paragraph, so the final paragraph mark difference is left untracked",
-      });
+  const hasFollower = end + 1 < n;
+  for (let k = start; k <= end; k++) {
+    if (!info(k).paragraph) continue;
+    if (k === end && !hasFollower) {
+      step({ kind: "untracked" });
       continue;
     }
-    markParagraphGlyph(entries[i].el, glyphKind(entries[i].cls), ctx.meta);
+    step({ kind: "glyph", at: k, glyph: glyphKind(info(k).cls) });
   }
 
   // Self-marked paragraphs join with the FOLLOWING one when reviewed, so the
@@ -1939,22 +2547,61 @@ function markParagraphRun(entries: Entry[], start: number, end: number, ctx: Ctx
   let at = start;
   while (at <= end) {
     let last = at;
-    while (last + 1 <= end && entries[last + 1].cls === entries[at].cls) last++;
-    const follower = entries[last + 1];
-    if (follower && isParagraph(entries[at].el) && isParagraph(follower.el)) {
-      const own = child(entries[at].el, "pPr");
-      const other = child(follower.el, "pPr");
-      if (entries[at].cls === "deleted") alignParagraphProps(entries[at].el, other, own, ctx);
-      else alignParagraphProps(entries[at].el, own, other, ctx);
-    }
+    while (last + 1 <= end && info(last + 1).cls === info(at).cls) last++;
+    // Reviewed, the chain joins the first paragraph that survives the same
+    // review: past range markers, and past blocks of its own class, which go
+    // first (an inserted content control after an inserted paragraph: on
+    // reject the paragraph joined the heading after it, uspto-follow-on).
+    let follower = last + 1;
+    while (follower < n && (info(follower).marker || info(follower).cls === info(at).cls)) follower++;
+    if (follower < n && info(at).paragraph && info(follower).paragraph) step({ kind: "props", at, follower });
     at = last + 1;
   }
 }
 
-function glyphKind(cls: BlockClass): "ins" | "del" {
+/**
+ * Apply one mark step. `entry` gives an entry by index; `pPrOf` gives an
+ * entry's paragraph properties as the original or the revised document has
+ * them.
+ */
+export function applyMarkStep(
+  step: MarkStep,
+  entry: (i: number) => Entry,
+  pPrOf: (i: number, side: "original" | "revised") => XmlElement | undefined,
+  ctx: Ctx,
+): void {
+  if (step.kind === "untracked") {
+    ctx.note({
+      code: "no-common-paragraph",
+      detail: `the documents share no paragraph${ctx.container ? ` in ${ctx.container}` : ""}, so the final paragraph mark difference is left untracked`,
+    });
+  } else if (step.kind === "glyph") {
+    markParagraphGlyph(entry(step.at).el, step.glyph, ctx.meta);
+  } else {
+    const head = entry(step.at);
+    const own = child(head.el, "pPr");
+    // Reviewed, the head joins its follower and keeps its own properties: on
+    // accept they must be the follower's as revised, on reject the follower's
+    // as original (parity-text: the follower's revised alignment came back on
+    // reject).
+    if (head.cls === "deleted") alignParagraphProps(head.el, pPrOf(step.follower, "revised"), own, ctx);
+    else alignParagraphProps(head.el, own, pPrOf(step.follower, "original"), ctx);
+  }
+}
+
+/** Paragraph properties as the original had them: a w:pPrChange's record, else the properties themselves. */
+export function originalProps(pPr: XmlElement | undefined): XmlElement | undefined {
+  return child(child(pPr, "pPrChange"), "pPr") ?? pPr;
+}
+
+function endsSection(el: XmlElement): boolean {
+  return isParagraph(el) && !!child(child(el, "pPr"), "sectPr");
+}
+
+export function glyphKind(cls: BlockClass): "ins" | "del" {
   return cls === "inserted" ? "ins" : "del";
 }
 
-function isParagraph(el: XmlElement): boolean {
+export function isParagraph(el: XmlElement): boolean {
   return localName(el.name) === "p";
 }

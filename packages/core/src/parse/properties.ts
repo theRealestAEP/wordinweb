@@ -26,6 +26,19 @@ export interface ParseContext {
   /** Tracked-changes display: "final" hides deletions and shows insertions
    * plain (default); "markup" colors both. */
   revisionView?: "final" | "markup";
+  /** Markup printed with Word's author colors: each author's color, in the
+   * order the authors first appear; a run in a change records the change
+   * (Run.changes). Absent, the markup view colors insertions green and
+   * deletions red for every author, as the editor shows them. */
+  revisionColor?: (author: string) => string;
+  /** With revisionColor: the moves' balloon labels. A move is numbered by
+   * its name (the w:name of its move range), in the order the names first
+   * appear; its origin says "Moved down" when it comes before its
+   * destination, else "Moved up". The parse that reads the document in
+   * order sets `labels` (by the move element's Revision id), so a later
+   * parse of one block alone labels its moves the same. Shared by every
+   * copy of the context. */
+  moves?: { open: { from?: string; to?: string }; byName: Map<string, { number: number; down: boolean }>; labels: Map<string, string> };
 }
 
 // ---------- colors ----------
@@ -161,6 +174,7 @@ export function parseBorder(el: XmlElement | undefined, ctx: ParseContext): Bord
     rawWidth: eighthPtToPx(sz),
     color,
     space: ptToPx(space),
+    ...(["1", "true", "on"].includes(attr(el, "shadow") ?? "") ? { shadow: true } : {}),
   };
 }
 
@@ -310,6 +324,9 @@ export function parseRunProps(rPr: XmlElement | undefined, ctx: ParseContext): R
 
   const lang = childVal(rPr, "lang");
   if (lang) props.lang = lang;
+  const langEl = child(rPr, "lang");
+  const langBidi = langEl && attr(langEl, "bidi");
+  if (langBidi) props.langBidi = langBidi;
 
   return props;
 }

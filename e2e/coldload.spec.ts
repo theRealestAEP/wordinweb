@@ -116,12 +116,33 @@ test("cold load phases: blank landing and a big autosaved document", async ({ pa
   // visibilitychange path the editor already listens on.
   await page.locator(PAGE).first().click({ position: { x: 30, y: 25 } });
   await page.keyboard.type("Z");
-  await page.evaluate(() => {
+  const flushedAt = await page.evaluate(() => {
+    const now = Date.now();
     Object.defineProperty(document, "visibilityState", { value: "hidden", configurable: true });
     document.dispatchEvent(new Event("visibilitychange"));
+    return now;
   });
-  // The write is async; give IndexedDB a moment to land it.
-  await page.waitForTimeout(1500);
+  // The write is async, and a slow CI runner can take seconds to land a big
+  // document: wait until the autosave slot holds this flush.
+  await expect
+    .poll(
+      () =>
+        page.evaluate(
+          () =>
+            new Promise<number>((resolve) => {
+              const open = indexedDB.open("wordinweb-bundles");
+              open.onsuccess = () => {
+                const get = open.result.transaction("bundles").objectStore("bundles").get("local:autosave");
+                get.onsuccess = () => resolve(get.result?.savedAt ?? 0);
+                get.onerror = () => resolve(0);
+                open.result.close();
+              };
+              open.onerror = () => resolve(0);
+            }),
+        ),
+      { message: "the autosave never landed", timeout: 60_000 },
+    )
+    .toBeGreaterThanOrEqual(flushedAt);
 
   // Scenario 2: cold load restoring the big document from this browser.
   await measureLoad(page, "bigdoc-restore");

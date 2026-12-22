@@ -132,6 +132,15 @@ export class EditHistory {
     this.lastTime = now;
   }
 
+  /** Forget every undo and redo step. The next checkpoint starts from the
+   * document as it is then. */
+  clear(): void {
+    this.undoStack = [];
+    this.redoStack = [];
+    this.shadow = null;
+    this.lastKey = null;
+  }
+
   undo(): boolean {
     this._lastTextChanges = null;
     const entry = this.undoStack.pop();

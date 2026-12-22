@@ -808,7 +808,7 @@ export function App({ url, httpBase, docId, clientId, name, docKey, ownerToken, 
 
   const download = () => {
     if (!session?.doc) return;
-    const blob = new Blob([session.doc.save() as BlobPart], {
+    const blob = new Blob([session.doc.saveFile() as BlobPart], {
       type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     });
     const a = document.createElement("a");

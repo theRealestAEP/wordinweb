@@ -38,8 +38,11 @@ import {
   LineBox,
   breakParagraph,
   fontOf,
+  leadingBreakOf,
   resolveField,
+  resolveFieldInstruction,
   setBreakCacheWindowed,
+  starNumberFormat,
 } from "./inline.js";
 import { TextMeasurer, createMeasurer, quantizeQuarterPt } from "./measure.js";
 import {
@@ -49,11 +52,22 @@ import {
   LayoutFontSample,
   LayoutResult,
   LayoutWindow,
+  LineEdgeItem,
   PageItem,
+  RectItem,
   TextItem,
 } from "./types.js";
+import { joinBoxBorders } from "./border-edges.js";
 
 const INITIAL_MODEL_WINDOW_PAGES = 12;
+
+/** Preserve small bleeds; bring substantially off-page anchors back into view. */
+function anchorPositionOnPage(position: number, size: number, pageSize: number): number {
+  if (size >= pageSize) return 0;
+  const overflow = Math.max(-position, position + size - pageSize);
+  if (overflow < size / 4) return position;
+  return Math.max(0, Math.min(position, pageSize - size));
+}
 
 /** Break options for a lookahead simulation. These sites sum line heights to
  * decide whether a following block fits, and never paint what they break, so
@@ -129,7 +143,7 @@ export function layoutDocument(doc: DocxDocument, options: LayoutOptions = {}): 
   return layoutWithBodyPageTotal(doc, measurer, options.windowModel === true, options.mergeRecord);
 }
 
-function bodyHasPageTotal(el: XmlElement): boolean {
+export function bodyHasPageTotal(el: XmlElement): boolean {
   const name = el.name.includes(":") ? el.name.slice(el.name.indexOf(":") + 1) : el.name;
   if (name === "instrText" && /\bNUMPAGES\b/i.test(el.text)) return true;
   if (name === "fldSimple" && /\bNUMPAGES\b/i.test(el.attrs["w:instr"] ?? "")) return true;
@@ -199,6 +213,42 @@ export async function layoutDocumentAsync(
   return result;
 }
 
+export interface StreamLayoutOptions {
+  measurer: TextMeasurer;
+  /** The document-order assignments every pass over a streamed body shares
+   * (see Prescan). Made from the blocks when absent. */
+  prescan?: Prescan;
+  /** A page total the body's NUMPAGES fields show while laying out, as the
+   * passes of layoutDocument's convergence pass each other. */
+  knownTotalPages?: number;
+  /** The counting pass's page total and bookmark pages: what this pass's
+   * headers, footers and PAGEREF fields show. Absent on a counting pass, whose
+   * pages are paginated only, never painted or finished. */
+  final?: { totalPages: number; bookmarks: Map<string, string> };
+  /** Each finished page, in order. Its items are the caller's once this
+   * returns: the engine keeps nothing of a page it has handed out. */
+  onPage: (page: LaidOutPage) => void | Promise<void>;
+}
+
+export interface StreamLayoutResult {
+  totalPages: number;
+  /** Bookmark name -> display page number. */
+  bookmarks: Map<string, string>;
+  /** Bookmark name -> the index (from 0) of the page it starts on. */
+  bookmarkPageIndices: Map<string, number>;
+}
+
+/** Lay the document out front to back, handing each page to `options.onPage`
+ * as soon as no later block can touch it and keeping nothing of it after. A
+ * counting pass (no `final`) learns the page total and the bookmark pages; a
+ * rendering pass paints each page with them, as a whole layoutDocument run
+ * paints it. */
+export async function layoutDocumentStream(doc: DocxDocument, options: StreamLayoutOptions): Promise<StreamLayoutResult> {
+  const engine = new Engine(doc, options.measurer, options.knownTotalPages);
+  engine.prescan = options.prescan ?? null;
+  return engine.runStream(options);
+}
+
 function yieldToMain(signal?: AbortSignal): Promise<void> {
   signal?.throwIfAborted();
   return new Promise((resolve, reject) => {
@@ -228,6 +278,18 @@ type ResolvedFrame = NonNullable<ParaProps["frame"]> & {
   wrap: "around" | "auto" | "notBeside" | "through" | "tight" | "none";
 };
 
+/** A strike rule being joined across a line's spans (see emitLine). */
+interface StrikeRun {
+  /** The last span joined, by index in the line. */
+  index: number;
+  x0: number;
+  x1: number;
+  yMid: number;
+  size: number;
+  double: boolean;
+  fill: string;
+}
+
 interface InternalPage {
   items: PageItem[];
   /** Items put at the front of `items` to paint under the text. Each one moves
@@ -239,6 +301,10 @@ interface InternalPage {
   /** The page shell remains, but positioned items can be rematerialized. */
   discarded?: boolean;
   sp: SectionProps;
+  /** The props the page opened with, once a continuous section has taken
+   * it over (newBand replaces sp). The header and footer belong to the
+   * section at the top of the page, so they are laid out against these. */
+  hfSp?: SectionProps;
   physIndex: number;
   displayNumber: number;
   headerRel?: string;
@@ -260,11 +326,11 @@ interface InternalPage {
    * a document/section start — space-before drops at its top; section-start
    * pages keep the carry-remainder rule and the doc start keeps full before. */
   softTop: boolean;
-  /** Section the page was opened under. It picks the header/footer variant and
-   * any page-number restart; `sp` moves on when a continuous section joins. */
-  openSp: SectionProps;
   /** The header outgrew the nominal top margin and pushed bodyTop below it. */
   headerGrown?: boolean;
+  /** enterSection opened this page for the next section's opener, whose
+   * leading page break it stands for (see keepEmptyAfter). */
+  openedForLeadingBreak?: true;
   colXs: number[];
   colWidths: number[];
   hfStart?: number;
@@ -274,12 +340,39 @@ interface InternalPage {
   openingReserved?: boolean;
   openingColumnReserve?: number;
   /** Footnote content bound to each column, emitted above bodyBottom at the end. */
-  footnotes: { items: PageItem[]; height: number; column: number }[];
+  footnotes: PageNote[];
   footnoteH: number[];
   /** Column bands laid on this page, in order, for w:cols w:sep rules. A band
    * opens at newPage/newBand; bottoms[i] tracks column i's deepest glyph
    * bottom (baseline + descent) so the separator can span the band. */
   bands: ColumnBand[];
+}
+
+/** A footnote, or the part of one that continues from an earlier page, laid
+ * out as a frame at its column width (y from 0 at the part's top). */
+interface NotePart {
+  items: PageItem[];
+  height: number;
+  /** Heights at which the part may split, ascending. The last is `height`. */
+  cuts: number[];
+  /** The part continues a note that began in an earlier column or page. */
+  continued?: boolean;
+  /** The note's id, and the column width it was laid out at. */
+  id: number;
+  width: number;
+}
+
+/** A note part placed in one column's note area. `continued` marks the part
+ * of a note that began on an earlier page or column. */
+interface PageNote {
+  items: PageItem[];
+  height: number;
+  column: number;
+  /** The column's left edge and width when the note joined it: a later
+   * band on the page may change the page's columns. */
+  x: number;
+  width: number;
+  continued?: boolean;
 }
 
 interface ColumnBand {
@@ -302,7 +395,7 @@ interface LayoutSnapshot {
   colXs: number[];
   colWidths: number[];
   pageSp: SectionProps;
-  footnotes: { items: PageItem[]; height: number; column: number }[];
+  footnotes: PageNote[];
   footnoteH: number[];
   bands: ColumnBand[];
   bodyTop: number;
@@ -321,18 +414,21 @@ interface LayoutSnapshot {
   bannerSlotUsed: number;
   counters: Map<number, number[]>;
   seenNumIds: Set<number>;
+  consumedFrames: Set<object>;
   bookmarkPages: Map<string, string>;
   bookmarkPageIndices: Map<string, number>;
   placedFootnotes: Set<number>;
+  noteCarry: NotePart[];
   lnCounter: number;
   lnLastPage: InternalPage | undefined;
   lnResetEpoch: number;
   lastRealPage: InternalPage | null;
+  consumedAnchors: Set<Shape>;
 }
 
 /** Engine state captured at a clean page top, enough to resume block layout
- * there in a fresh Engine and reproduce the identical tail (single-section,
- * incremental path only — see Engine.run/capturePoint/resumeAt). */
+ * there in a fresh Engine and reproduce the identical tail (see
+ * Engine.capturePoint/layoutFrom). */
 interface IncrState {
   col: number;
   y: number;
@@ -353,14 +449,15 @@ interface IncrState {
    * rebuilt without re-running newPage's section/hf logic. */
   page: {
     sp: SectionProps;
+    hfSp?: SectionProps;
     physIndex: number;
     displayNumber: number;
     bodyTop: number;
     bodyBottom: number;
     bandTop: number;
     softTop: boolean;
-    openSp: SectionProps;
     headerGrown?: boolean;
+    openedForLeadingBreak?: true;
     headerRel?: string;
     footerRel?: string;
     headerHeight: number;
@@ -409,12 +506,13 @@ export interface IncrData {
    * formatting refreshes while preserving them for in-place text edits. */
   modelVersion: number;
   seqCounters: Map<string, number>;
-  seqAssigned: WeakMap<object, string>;
-  refFieldPosition: WeakMap<object, "above" | "below">;
-  refFieldParaNumber: WeakMap<object, string>;
+  seqAssigned: FieldMemo<string>;
+  setBookmarks: Map<string, FieldContent>;
+  refFieldPosition: FieldMemo<"above" | "below">;
+  refFieldParaNumber: FieldMemo<string>;
   /** Note id -> number. Every mark after a changed number is stale. */
-  footnoteNumbers: Map<number, number>;
-  endnoteNumbers: Map<number, number>;
+  footnoteNumbers: Map<number, number | string>;
+  endnoteNumbers: Map<number, number | string>;
   /** Bookmark -> text its REF fields showed. The fields can sit on any page. */
   refTexts: Map<string, string | undefined>;
   /** Mail-merge record this layout painted (mergeRecordKey; "" for none).
@@ -530,6 +628,9 @@ const NOTE_SEP_RESERVE = 40;
  * the separator at 573.75pt and the final body glyph at 559.58pt; 26px puts
  * the web line-fit boundary at 558.45pt while keeping the note itself fixed. */
 const MULTI_COL_NOTE_SEP_RESERVE = 26;
+/** Share of the body height a column's note area may take. A longer note
+ * splits and continues on the next page. */
+const NOTE_AREA_SHARE = 0.9;
 /** Word's separator rule is a short line, 2in max. */
 const NOTE_SEP_LEN = 192;
 /** Extra leading between the ENDNOTE separator rule and the first endnote line.
@@ -569,6 +670,239 @@ function formatNoteMark(n: number, fmt: string): string {
   return formatNumber(n, PAGE_FMT[fmt] ?? "decimal");
 }
 
+/** A value assigned to one field occurrence, read back by the field's object
+ * identity — or by the stable key `keyOf` gives it, for a streamed body whose
+ * blocks are parsed afresh on every pass (see Prescan). */
+class FieldMemo<V> {
+  private readonly byObject = new WeakMap<object, V>();
+  private readonly byKey = new Map<string, V>();
+
+  constructor(private readonly keyOf?: (field: object) => string | undefined) {}
+
+  get(field: object): V | undefined {
+    const key = this.keyOf?.(field);
+    return key === undefined ? this.byObject.get(field) : this.byKey.get(key);
+  }
+
+  set(field: object, value: V): void {
+    const key = this.keyOf?.(field);
+    if (key === undefined) this.byObject.set(field, value);
+    else this.byKey.set(key, value);
+  }
+}
+
+/** SEQ counters keyed by identifier; each field occurrence keeps its
+ * first-assigned value so paragraph re-breaks don't double-count. */
+function assignSeq(
+  assigned: FieldMemo<string>,
+  counters: Map<string, number>,
+  ident: string,
+  key: object,
+  instr: string,
+): string {
+  const prior = assigned.get(key);
+  if (prior !== undefined) return prior;
+  const rMatch = /\\r\s*(\d+)/.exec(instr);
+  const repeat = /\\c(\s|$)/.test(instr);
+  let n: number;
+  if (rMatch) n = parseInt(rMatch[1], 10);
+  else if (repeat) n = counters.get(ident) ?? 1;
+  else n = (counters.get(ident) ?? 0) + 1;
+  counters.set(ident, n);
+  const text = starNumberFormat(instr, n) ?? String(n);
+  assigned.set(key, text);
+  return text;
+}
+
+/**
+ * What one walk of the body in document order assigns before layout:
+ *
+ * - SEQ values. A REF to a caption's `_Ref` bookmark can be laid out pages
+ *   BEFORE the caption itself (gatech's table of figures on p10 references
+ *   the body caption): resolving the bookmark's SEQ lazily at REF time would
+ *   consume the counter out of order, so every occurrence is pinned up front.
+ * - REF `\p` position ("above"/"below") and `\r` paragraph number, keyed by
+ *   the field occurrence. Word recomputes these on open; the docx cache is
+ *   stale (probe3-index-xrefs' `REF … \p` caches "Table 1 below" but Word
+ *   paints "above"; `REF … \r` caches "1" for an unnumbered caption Word
+ *   numbers "0"). Only \p/\r-switched REF fields are recorded.
+ * - Note numbers. Marks are numbered by document order of their references,
+ *   not layout order. w:numRestart's "eachSect" value resets the running
+ *   counter to that section's own numStart when the section begins.
+ *   "eachPage" is NOT honored: numbers are assigned before pagination runs,
+ *   so which page a note lands on isn't known yet; the value round-trips
+ *   (parse/section.ts, setFootnoteOptions/setEndnoteOptions) but the layout
+ *   keeps counting continuously.
+ *
+ * The engine feeds every body block in, section by section, then finishes
+ * with the section properties; a streamed body does the same as its blocks
+ * are first parsed, and the result serves every later pass over it.
+ */
+export class Prescan {
+  readonly seq: FieldMemo<string>;
+  readonly refPosition: FieldMemo<"above" | "below">;
+  readonly refParaNumber: FieldMemo<string>;
+  readonly seqCounters = new Map<string, number>();
+  readonly setBookmarks = new Map<string, FieldContent>();
+  /** Bookmarks that REF fields name. */
+  readonly refTargets = new Set<string>();
+  readonly footnoteNumbers = new Map<number, number | string>();
+  readonly endnoteNumbers = new Map<number, number | string>();
+  /** Each bookmark's first-seen paragraph ordinal, and whether that paragraph carries list numbering. */
+  private readonly bmOrdinal = new Map<string, number>();
+  private readonly bmNumbered = new Map<string, boolean>();
+  private readonly refs: { field: FieldContent; ordinal: number; target: string; position: boolean; number: boolean }[] = [];
+  private readonly notes: { type: "footnote" | "endnote"; id: number; section: number; customMark?: string }[] = [];
+  /** Linked text-box chains (wps:txbx/@id, wps:linkedTxbx) by chain id: the
+   * story (the seq-0 box's blocks) and each box's text height by chainSeq.
+   * A box finds where its part of the story starts from the boxes before it
+   * in the chain, whatever order the anchors are laid out in. */
+  readonly textboxChains = new Map<string, { blocks?: Block[]; capacities: Map<number, number> }>();
+  private ordinal = 0;
+  private section = 0;
+
+  constructor(
+    private readonly doc: DocxDocument,
+    keyOf?: (field: object) => string | undefined,
+  ) {
+    this.seq = new FieldMemo(keyOf);
+    this.refPosition = new FieldMemo(keyOf);
+    this.refParaNumber = new FieldMemo(keyOf);
+  }
+
+  visit(block: Block): void {
+    if (block.type !== "paragraph") {
+      for (const row of block.rows) for (const cell of row.cells) for (const nested of cell.blocks) this.visit(nested);
+      return;
+    }
+    this.ordinal++;
+    for (const nm of block.bookmarks ?? []) {
+      if (!this.bmOrdinal.has(nm)) {
+        this.bmOrdinal.set(nm, this.ordinal);
+        this.bmNumbered.set(nm, !!block.props.numbering);
+      }
+    }
+    const runs = block.children.flatMap((c) => c.type === "run" ? [c] : c.runs);
+    for (const [runIndex, r] of runs.entries()) {
+      for (const [contentIndex, rc] of r.content.entries()) {
+        if (rc.kind === "noteRef") {
+          if (rc.self) continue;
+          // A reference in hidden text (w:vanish, its own or its paragraph
+          // style's) is not shown, and Word omits its note too.
+          if (block.type === "paragraph" && this.doc.effectiveRunProps(block, r.props).vanish) continue;
+          const known = rc.noteType === "footnote" ? this.doc.footnotes : this.doc.endnotes;
+          if (known.has(rc.id)) {
+            // Symbols are parsed as text too. The mark can follow the
+            // reference in the same run or in the next run.
+            const following = r.content[contentIndex + 1] ?? runs[runIndex + 1]?.content[0];
+            const customMark = rc.customMarkFollows ? (following?.kind === "text" ? following.text : "") : undefined;
+            this.notes.push({ type: rc.noteType, id: rc.id, section: this.section, customMark });
+          }
+          continue;
+        }
+        if (rc.kind === "anchor" && rc.shape.type === "textbox" && rc.shape.chainId !== undefined) {
+          this.visitChainBox(rc.shape);
+          continue;
+        }
+        if (rc.kind !== "field") continue;
+        this.visitField(rc);
+      }
+    }
+  }
+
+  private visitChainBox(shape: Extract<Shape, { type: "textbox" }>): void {
+    let chain = this.textboxChains.get(shape.chainId!);
+    if (!chain) {
+      chain = { capacities: new Map() };
+      this.textboxChains.set(shape.chainId!, chain);
+    }
+    const seq = shape.chainSeq ?? 0;
+    if (seq === 0) chain.blocks = shape.blocks;
+    const ins = shape.insets ?? TEXTBOX_INSETS;
+    chain.capacities.set(seq, shape.height - ins.t - ins.b);
+  }
+
+  private visitField(field: FieldContent): void {
+    for (const part of field.instructionParts ?? []) {
+      if (typeof part !== "string") this.visitField(part);
+    }
+    const parts = field.instruction.trim().split(/\s+/);
+    if (parts[0]?.toUpperCase() === "SEQ" && parts[1]) {
+      assignSeq(this.seq, this.seqCounters, parts[1], field, field.instruction.trim());
+    }
+    const set = /^\s*SET\s+(?:"([^"]+)"|([^\s\\]+))/i.exec(field.instruction);
+    if (set) this.setBookmarks.set(set[1] ?? set[2], field);
+    // Both REF and PAGEREF honour \p (position).
+    const m = /^\s*(PAGE)?REF\s+([^\s\\]+)([\s\S]*)$/i.exec(field.instruction);
+    if (!m) return;
+    if (!m[1]) this.refTargets.add(m[2]);
+    const position = /\\p(\s|$)/i.test(m[3]);
+    const number = /\\r(\s|$)/i.test(m[3]);
+    if (position || number) this.refs.push({ field, ordinal: this.ordinal, target: m[2], position, number });
+  }
+
+  /** The blocks visited from here on belong to the next section. */
+  endSection(): void {
+    this.section++;
+  }
+
+  /** Resolve what needed the whole walk: `sections` are every section's properties, in order. */
+  finish(sections: SectionProps[]): void {
+    for (const ref of this.refs) {
+      const tord = this.bmOrdinal.get(ref.target);
+      if (tord === undefined) continue;
+      if (ref.position) this.refPosition.set(ref.field, tord <= ref.ordinal ? "above" : "below");
+      // An unnumbered target paragraph has no list number: Word's \r shows
+      // "0" (the index-xrefs caption is unnumbered).
+      if (ref.number && !this.bmNumbered.get(ref.target)) this.refParaNumber.set(ref.field, "0");
+    }
+    let section = -1;
+    let fnCounter = 0;
+    let enCounter = 0;
+    for (const note of this.notes) {
+      while (section < note.section) {
+        section++;
+        const sp = sections[section];
+        if (section === 0 || sp?.footnoteNumRestart === "eachSect") fnCounter = (sp?.footnoteNumStart ?? 1) - 1;
+        if (section === 0 || sp?.endnoteNumRestart === "eachSect") enCounter = (sp?.endnoteNumStart ?? 1) - 1;
+      }
+      const numbers = note.type === "footnote" ? this.footnoteNumbers : this.endnoteNumbers;
+      if (numbers.has(note.id)) continue;
+      numbers.set(note.id, note.customMark ?? (note.type === "footnote" ? ++fnCounter : ++enCounter));
+    }
+  }
+}
+
+/** Default text box insets px (bodyPr lIns/tIns/rIns/bIns: 0.1in, 0.05in). */
+const TEXTBOX_INSETS = { l: 9.6, t: 4.8, r: 9.6, b: 4.8 };
+
+/** Where the part of a linked chain's story that follows a box starts: the
+ * top of the first line past the box bottom (story Y, frame-local), or
+ * Infinity when the story ends in the box. `start` is where the box's part
+ * starts and `capacity` its text height. The box always takes the first line
+ * of its part, clipped at its bottom when the box is shorter than the line:
+ * Word places at least one line in a box rather than leave it empty. */
+function chainBoxEnd(items: PageItem[], start: number, capacity: number): number {
+  let firstTop = Infinity;
+  for (const it of items) if (it.kind === "text" && it.lineTop >= start - 0.5) firstTop = Math.min(firstTop, it.lineTop);
+  let end = Infinity;
+  for (const it of items) {
+    if (it.kind !== "text" || it.lineTop <= firstTop + 0.5) continue;
+    if (it.lineTop - start + it.lineHeight > capacity + 0.5) end = Math.min(end, it.lineTop);
+  }
+  return end;
+}
+
+function prescanDocument(doc: DocxDocument): Prescan {
+  const prescan = new Prescan(doc);
+  for (const section of doc.sections) {
+    for (const block of section.blocks) prescan.visit(block);
+    prescan.endSection();
+  }
+  prescan.finish(doc.sections.map((section) => section.props));
+  return prescan;
+}
+
 class Engine {
   private pages: InternalPage[] = [];
   private cur!: InternalPage;
@@ -601,6 +935,8 @@ class Engine {
   /** Bookmark name -> formatted display page number (PAGEREF rewrite). */
   private bookmarkPages = new Map<string, string>();
   private bookmarkPageIndices = new Map<string, number>();
+  /** Bookmarks this run has met: a text item marks each one's first place. */
+  private bookmarksSeen = new Set<string>();
   /** STYLEREF page-awareness: styleIds whose paragraphs a header/footer STYLEREF
    * references (null until precomputed; empty set = no STYLEREF, tracking off). */
   private styleRefTrack: Set<string> | null = null;
@@ -612,6 +948,9 @@ class Engine {
   private styleRefSeen = new WeakSet<object>();
   /** List counters per abstractNumId. */
   private counters = new Map<number, number[]>();
+  /** List counters as they stood when each vertically merged rotated cell was
+   * first laid out, so its second layout at the merged height numbers alike. */
+  private mergedRotatedCounters = new WeakMap<object, { counters: Map<number, number[]>; seen: Set<number> }>();
   /** numIds already referenced once (their startOverride restart has fired). */
   private seenNumIds = new Set<number>();
   /** Floating-image exclusion rects per page (page coords). */
@@ -622,15 +961,17 @@ class Engine {
   /** Resolved floating-table footprints. Omitted tblOverlap permits overlap;
    * `never` tables are shifted below earlier colliding floating tables. */
   private floatingTablePositions = new Map<Table, { page: InternalPage; x: number; y: number; width: number; height: number; allowOverlap: boolean }>();
-  /** Linked text-box chains (wps:linkedTxbx): the seq-0 box records its story
-   * and the frame-local Y at which it overflowed, so later boxes continue it. */
-  private textboxChains = new Map<string, { blocks: Block[]; consumedY: number }>();
-  /** Note id → sequential display number, assigned in document order pre-layout. */
-  private footnoteNumbers = new Map<number, number>();
-  private endnoteNumbers = new Map<number, number>();
+  /** Linked text-box chains, from the prescan (Prescan.textboxChains). */
+  private textboxChains = new Map<string, { blocks?: Block[]; capacities: Map<number, number> }>();
+  /** Note id → display number or custom mark, assigned in document order pre-layout. */
+  private footnoteNumbers = new Map<number, number | string>();
+  private endnoteNumbers = new Map<number, number | string>();
   private placedFootnotes = new Set<number>();
   /** Laid-out footnote content cache (id@width → frame). */
-  private noteCache = new Map<string, { items: PageItem[]; height: number }>();
+  private noteCache = new Map<string, NotePart>();
+  /** Note parts that did not fit in the current column's note area. They
+   * continue at the top of the next column's or page's note area. */
+  private noteCarry: NotePart[] = [];
   /** Resolved conditional table formats per style id (w:tblStylePr chain). */
   private condCache = new Map<string, ReturnType<typeof resolveTableConditional>>();
   /** Mark text for the note body currently being laid out. */
@@ -686,6 +1027,9 @@ class Engine {
   /** Set when something outside the eligible envelope was hit mid-layout (a
    * float, banner, column band, …); disables incremental reuse for this result. */
   private incrAbort = false;
+  /** The streaming run in progress (see runStream): its options, and how many
+   * pages it has handed out. */
+  private stream: { options: StreamLayoutOptions; flushed: number } | null = null;
   /** Added to page indices so a resumed tail numbers pages continuing from the
    * reused prefix instead of from 1. */
   private physBase = 0;
@@ -798,16 +1142,16 @@ class Engine {
     this.physBase = resume.pageCount;
     this.displayBase = resume.state.page.displayNumber - 1;
     this.materializeEndPage = endPage;
+    this.bookmarkPages = new Map(data.bookmarks);
+    this.bookmarkPageIndices = new Map(data.bookmarkPageIndices);
     this.seqCounters = new Map(data.seqCounters);
     this.seqAssigned = data.seqAssigned;
     this.refFieldPosition = data.refFieldPosition;
     this.refFieldParaNumber = data.refFieldParaNumber;
+    this.setBookmarks = data.setBookmarks;
     this.restoreIncrState(resume.state, []);
     this.layoutFrom(resume);
 
-    // After the blocks: a bookmark already in the map does not tag its line.
-    this.bookmarkPages = data.bookmarks;
-    this.bookmarkPageIndices = data.bookmarkPageIndices;
     if (resume.pageCount === 0 && resume.blockIdx === 0) this.applyOpeningFlowOverlap();
     this.emitColumnSeparators();
     this.finalizeHeadersFooters(data.pages.length);
@@ -851,8 +1195,9 @@ class Engine {
 
     for (let i = 0; i < this.pages.length; i++) {
       const page = this.pages[i];
-      this.sp = page.sp;
-      const contentWidth = page.sp.pageWidth - page.sp.marginLeft - page.sp.marginRight - page.sp.gutter;
+      const sp = page.hfSp ?? page.sp;
+      this.sp = sp;
+      const contentWidth = sp.pageWidth - sp.marginLeft - sp.marginRight - sp.gutter;
       const header = this.doc.headers.get(page.headerRel ?? "");
       const footer = this.doc.footers.get(page.footerRel ?? "");
       const headerHeight = this.measureHeaderFooter(header, page, contentWidth, this.pageFieldFrameOverlay(header), true);
@@ -920,6 +1265,60 @@ class Engine {
     return this.finishRun();
   }
 
+  async runStream(options: StreamLayoutOptions): Promise<StreamLayoutResult> {
+    this.stream = { options, flushed: 0 };
+    // Nothing resumes a streamed run, so it captures no points.
+    this.incrAbort = true;
+    this.startRun();
+    if (options.final) this.bookmarkPages = new Map(options.final.bookmarks);
+    const sections = this.doc.sections;
+    let prevSp: SectionProps | null = null;
+    for (let sectionIndex = 0; sectionIndex < sections.length; sectionIndex++) {
+      const section = sections[sectionIndex];
+      const next = sections[sectionIndex + 1];
+      this.enterSection(sections, sectionIndex, prevSp);
+      if (section.props.textDirection === "tbRl") this.layoutVerticalSection(section);
+      else if (this.balanceEligible(next)) this.layoutSection(section, next);
+      else {
+        this.balanceBottom = undefined;
+        this.balanceFinalPagePhys = undefined;
+        await this.layoutBlocksStream(section.blocks);
+      }
+      prevSp = this.leaveSection(section);
+      await this.flushPages();
+    }
+    if (this.pages.length === 0) this.sp = sections[0]?.props ?? ({} as SectionProps);
+    this.placeEndnotes();
+    this.flushNoteCarry();
+    await this.flushPages(true);
+    this.stream = null;
+    return { totalPages: this.pages.length, bookmarks: this.bookmarkPages, bookmarkPageIndices: this.bookmarkPageIndices };
+  }
+
+  /** Hand every page no later block can touch to the stream's sink: all of
+   * them at the end, else all but the one being laid. The run's balanced
+   * sections and endnotes come through here only once they are complete, so
+   * nothing a sink has seen is relaid or popped. */
+  private async flushPages(all = false): Promise<void> {
+    const stream = this.stream as { options: StreamLayoutOptions; flushed: number };
+    const end = all ? this.pages.length : this.pages.length - 1;
+    while (stream.flushed < end) {
+      const page = this.pages[stream.flushed];
+      if (stream.flushed === 0) this.applyOpeningFlowOverlap();
+      if (stream.options.final) {
+        const sp = this.sp;
+        this.finishPage(page, stream.options.final.totalPages);
+        this.sp = sp;
+      }
+      stream.flushed++;
+      await stream.options.onPage(laidOutPage(page));
+      page.items = [];
+      page.footnotes = [];
+      page.hiddenText = undefined;
+      this.floats.delete(page);
+    }
+  }
+
   private startRun(): void {
     // The relay and the window both run off capture points. The window also
     // rebuilds pages on their own, which does not place footnotes.
@@ -933,18 +1332,36 @@ class Engine {
       this.incrLastNumberingUse = this.lastNumberingUse(blocks);
     }
     this.windowFullRun = windowOk;
-    setBreakCacheWindowed(this.measurer, windowOk);
-    this.assignNoteNumbers();
-    this.assignSeqNumbers();
-    this.assignRefContext();
+    setBreakCacheWindowed(this.measurer, windowOk || this.stream !== null);
+    this.adoptPrescan(this.prescan ?? prescanDocument(this.doc));
     this.prepareStyleRef();
   }
 
-  private layoutSectionWithBoundary(
+  /** The document-order assignments this run resolves fields and note marks
+   * from. A streamed body hands in the prescan its first parse made; any
+   * other run walks the blocks itself in startRun. */
+  prescan: Prescan | null = null;
+
+  private adoptPrescan(prescan: Prescan): void {
+    this.footnoteNumbers = prescan.footnoteNumbers;
+    this.endnoteNumbers = prescan.endnoteNumbers;
+    // A copy: the chains of headers and footers are added as they are laid out.
+    this.textboxChains = new Map(prescan.textboxChains);
+    this.seqAssigned = prescan.seq;
+    this.seqCounters = new Map(prescan.seqCounters);
+    this.setBookmarks = prescan.setBookmarks;
+    this.refFieldPosition = prescan.refPosition;
+    this.refFieldParaNumber = prescan.refParaNumber;
+    this.refTargets = prescan.refTargets;
+  }
+
+  /** Open a section's first page or band, carrying the previous section's
+   * props across the boundary. */
+  private enterSection(
     sections: Section[],
     sectionIndex: number,
     prevSp: SectionProps | null,
-  ): SectionProps {
+  ): void {
       const section = sections[sectionIndex];
       const sp = section.props;
       this.curSectionIndex = sectionIndex;
@@ -954,16 +1371,26 @@ class Engine {
       // band must have ended in its first column - Word balances columns
       // before a continuous break, which we approximate by falling back to a
       // page break when content sits in a later column.)
+      //
+      // An empty page that an earlier section opened is shared too (see
+      // pageOpenedEmptyBySection). Word takes a page's headers and footers
+      // from the section at its top (govdocs 068399: an empty titlePg
+      // section 1 holds the FCC letterhead in its first-page header; the
+      // continuous section 2 has wider margins and its text starts on page 1
+      // under that letterhead, in LibreOffice too). Nothing sits on the page
+      // yet, so the margins may differ.
+      const openedEmpty = this.pages.length > 0 && this.pageOpenedEmptyBySection();
       const canContinue =
         sp.type === "continuous" &&
         prevSp !== null &&
         this.pages.length > 0 &&
         (this.col === 0 || this.prevBandBalanced) &&
-        !this.pageIsEmptyAtCursor() &&
+        (openedEmpty ||
+          (!this.pageIsEmptyAtCursor() &&
+            sp.marginLeft === prevSp.marginLeft &&
+            sp.marginRight === prevSp.marginRight)) &&
         sp.pageWidth === prevSp.pageWidth &&
         sp.pageHeight === prevSp.pageHeight &&
-        sp.marginLeft === prevSp.marginLeft &&
-        sp.marginRight === prevSp.marginRight &&
         // A continuous break that changes the page-number FORMAT can't stay on
         // the shared page - two different formats (e.g. decimal vs roman) can't
         // coexist on one sheet, so Word promotes it to a page break (wild-gatech:
@@ -1044,15 +1471,31 @@ class Engine {
       if (canContinue) {
         // This leading break will start a page. Create it before restoring the
         // carried after so placeParagraph does not clear the carry itself.
-        if (keepEmptyAfter) this.newPage(false);
-        else this.newBand();
+        if (keepEmptyAfter) {
+          this.newPage(false);
+          this.cur.openedForLeadingBreak = true;
+        } else this.newBand();
       } else this.newPage(true);
       if (prevSp !== null) {
         if (carryAfter !== this.lastParaSpacingAfter) this.lastParaAfterPad = 0;
         this.lastParaSpacingAfter = carryAfter;
       }
-      if (sp.textDirection === "tbRl") this.layoutVerticalSection(section);
+  }
+
+  private layoutSectionWithBoundary(
+    sections: Section[],
+    sectionIndex: number,
+    prevSp: SectionProps | null,
+  ): SectionProps {
+      const section = sections[sectionIndex];
+      this.enterSection(sections, sectionIndex, prevSp);
+      if (section.props.textDirection === "tbRl") this.layoutVerticalSection(section);
       else this.layoutSection(section, sections[sectionIndex + 1]);
+      return this.leaveSection(section);
+  }
+
+  /** Resume the flow below a section's columns. */
+  private leaveSection(section: Section): SectionProps {
       this.prevBandBalanced = this.balanceBottom !== undefined;
       if (this.balanceBottom !== undefined) {
         // Resume below the balanced band, reset to the first column so the next
@@ -1087,7 +1530,7 @@ class Engine {
         this.col = 0;
         this.balanceBottom = undefined;
       }
-      return sp;
+      return section.props;
   }
 
   private finishRun(): LayoutResult {
@@ -1097,11 +1540,8 @@ class Engine {
     }
     this.applyOpeningFlowOverlap();
     this.placeEndnotes();
-    this.emitFootnoteAreas();
-    this.emitColumnSeparators();
-    this.finalizeHeadersFooters(this.pages.length);
-    this.rewritePageRefs(this.pages);
-    this.applySectionVAlign();
+    this.flushNoteCarry();
+    for (const page of this.pages) this.finishPage(page, this.pages.length);
     this.releaseDiscardedPages();
     const pages: LaidOutPage[] = this.pages.map((p) => laidOutPage(p));
     const result: LayoutResult = {
@@ -1122,6 +1562,7 @@ class Engine {
         modelVersion: this.doc.modelVersion,
         seqCounters: this.seqCounters,
         seqAssigned: this.seqAssigned,
+        setBookmarks: this.setBookmarks,
         refFieldPosition: this.refFieldPosition,
         refFieldParaNumber: this.refFieldParaNumber,
         footnoteNumbers: this.footnoteNumbers,
@@ -1274,6 +1715,9 @@ class Engine {
     // reuse points are only captured on float-free page tops, and PAGEREF is
     // handled by the bookmark-stability check in runIncremental.)
     if (ln === "framePr" || ln === "tblpPr") return true;
+    // The boxes of a linked chain share one story, so an edit in one moves text
+    // in boxes on pages the relay does not lay.
+    if (ln === "linkedTxbx") return true;
     if (ln === "instrText" && /\b(NUMPAGES|SECTIONPAGES)\b/.test(el.text)) return true;
     if (ln === "fldSimple" && /\b(NUMPAGES|SECTIONPAGES)\b/.test(el.attrs["w:instr"] ?? "")) return true;
     for (const c of el.children) if (this.hasDisqualifyingFeature(c)) return true;
@@ -1353,6 +1797,7 @@ class Engine {
       p.footnotes.length !== 0 ||
       p.hiddenText ||
       p.openingReserved ||
+      this.noteCarry.length !== 0 ||
       this.anchorsAhead.size !== 0
     ) return;
     const blockIdx = this.curSectionStart + sectionBlockIdx;
@@ -1411,14 +1856,15 @@ class Engine {
         placedFootnotes: [...this.placedFootnotes],
         page: {
           sp: p.sp,
+          hfSp: p.hfSp,
           physIndex: p.physIndex,
           displayNumber: p.displayNumber,
           bodyTop: p.bodyTop,
           bodyBottom: p.bodyBottom,
           bandTop: p.bandTop,
           softTop: p.softTop,
-          openSp: p.openSp,
           headerGrown: p.headerGrown,
+          openedForLeadingBreak: p.openedForLeadingBreak,
           headerRel: p.headerRel,
           footerRel: p.footerRel,
           headerHeight: p.headerHeight,
@@ -1476,6 +1922,7 @@ class Engine {
           if (oldPage.hiddenText) p.hiddenText = oldPage.hiddenText;
           // Continuous sections that join the page below this block.
           p.sp = oldPage.sp;
+          p.hfSp = oldPage.hfSp;
           p.bands.push(...oldPage.bands.slice(pp.state.page.bands.length));
           this.incrConvergePrevPageIdx = pp.pageCount + 1;
           this.incrConvergeBlockIdx = blockIdx;
@@ -1546,14 +1993,15 @@ class Engine {
     const page: InternalPage = {
       items: prefixItems,
       sp: ps.sp,
+      hfSp: ps.hfSp,
       physIndex: ps.physIndex,
       displayNumber: ps.displayNumber,
       bodyTop: ps.bodyTop,
       bandTop: ps.bandTop,
       softTop: ps.softTop,
-      openSp: ps.openSp,
       bodyBottom: ps.bodyBottom,
       headerGrown: ps.headerGrown,
+      openedForLeadingBreak: ps.openedForLeadingBreak,
       headerRel: ps.headerRel,
       footerRel: ps.footerRel,
       headerHeight: ps.headerHeight,
@@ -1625,11 +2073,12 @@ class Engine {
    * the window's worth of pages from where it resumes, which is where the edit
    * (and so the caret, and so the viewport) is. */
   private canPaginateOnly(): boolean {
+    if (this.balMeasuring || this.cur.physIndex === -1) return false;
+    // A streamed counting pass paints nothing at all.
+    if (this.stream) return this.stream.options.final === undefined;
     return (
       (this.windowActive || this.windowRelay) &&
       this.materializeEndPage < 0 &&
-      !this.balMeasuring &&
-      this.cur.physIndex !== -1 &&
       this.pages.length - 1 >= INITIAL_MODEL_WINDOW_PAGES
     );
   }
@@ -1679,13 +2128,14 @@ class Engine {
     if (page.hfStart === undefined) return null;
     const physIndex = page.physIndex + pageShift;
     const displayNumber = page.displayNumber + displayShift;
-    const variant = page.openSp.titlePage && !page.softTop
+    const sp = page.hfSp ?? page.sp;
+    const variant = sp.titlePage && !page.softTop
       ? "first"
       : this.doc.evenAndOddHeaders && displayNumber % 2 === 0
         ? "even"
         : "default";
-    const headerRel = page.openSp.headerRefs[variant];
-    const footerRel = page.openSp.footerRefs[variant];
+    const headerRel = sp.headerRefs[variant];
+    const footerRel = sp.footerRefs[variant];
     const shifted: InternalPage = {
       ...page,
       items: page.items.slice(0, page.hfStart),
@@ -1707,8 +2157,8 @@ class Engine {
     };
     if (headerRel === page.headerRel && footerRel === page.footerRel) return shifted;
 
-    this.sp = shifted.sp;
-    const contentWidth = shifted.sp.pageWidth - shifted.sp.marginLeft - shifted.sp.marginRight - shifted.sp.gutter;
+    this.sp = sp;
+    const contentWidth = sp.pageWidth - sp.marginLeft - sp.marginRight - sp.gutter;
     const header = this.doc.headers.get(headerRel ?? "");
     const footer = this.doc.footers.get(footerRel ?? "");
     const headerHeight = this.measureHeaderFooter(header, shifted, contentWidth, this.pageFieldFrameOverlay(header), true);
@@ -1749,7 +2199,9 @@ class Engine {
     if (sameModel) this._incrFeatureOk = true;
     if (!this.incrEligible()) return fallback("ineligible");
     const blocks = this.bodyBlocks();
-    this.assignNoteNumbers();
+    const prescan = prescanDocument(this.doc);
+    this.footnoteNumbers = prescan.footnoteNumbers;
+    this.endnoteNumbers = prescan.endnoteNumbers;
     if (
       !sameNumbers(this.footnoteNumbers, inc.footnoteNumbers) ||
       !sameNumbers(this.endnoteNumbers, inc.endnoteNumbers)
@@ -1912,6 +2364,7 @@ class Engine {
 
     this.seqCounters = new Map(inc.seqCounters);
     this.seqAssigned = inc.seqAssigned;
+    this.setBookmarks = inc.setBookmarks;
     this.refFieldPosition = inc.refFieldPosition;
     this.refFieldParaNumber = inc.refFieldParaNumber;
     this.refTargets = new Set(inc.refTexts.keys());
@@ -1947,7 +2400,10 @@ class Engine {
     if (prefixGone) this.cur.discarded = true;
     this.layoutFrom(rp);
     if (rp.pageCount === 0 && rp.blockIdx === 0) this.applyOpeningFlowOverlap();
-    if (this.incrConvergePrevPageIdx < 0) this.placeEndnotes(); // else the retained pages hold them
+    if (this.incrConvergePrevPageIdx < 0) { // else the retained pages hold them
+      this.placeEndnotes();
+      this.flushNoteCarry();
+    }
     if (this.incrAbort) return fallback("layout-abort");
 
     const converged = this.incrConvergePrevPageIdx >= 0;
@@ -1963,7 +2419,7 @@ class Engine {
     if (pageShift !== 0) {
       let displayShift = this.incrDisplayShift;
       for (const page of inc.pages.slice(suffixStart)) {
-        if (!page.softTop && page.openSp.pageNumberStart !== undefined) displayShift = 0;
+        if (!page.softTop && (page.hfSp ?? page.sp).pageNumberStart !== undefined) displayShift = 0;
         const shifted = this.shiftRetainedPage(page, pageShift, displayShift);
         if (!shifted) return fallback("shifted-header-footer");
         shiftedSuffix.push(shifted);
@@ -2104,6 +2560,7 @@ class Engine {
         modelVersion: this.doc.modelVersion,
         seqCounters: this.seqCounters,
         seqAssigned: this.seqAssigned,
+        setBookmarks: this.setBookmarks,
         refFieldPosition: this.refFieldPosition,
         refFieldParaNumber: this.refFieldParaNumber,
         footnoteNumbers: this.footnoteNumbers,
@@ -2146,6 +2603,10 @@ class Engine {
    * footnote pages are never shifted.
    */
   private applySectionVAlign(): void {
+    for (const page of this.pages) this.applyVAlign(page);
+  }
+
+  private applyVAlign(page: InternalPage): void {
     const vExtent = (it: PageItem): { top: number; bottom: number } | null => {
       switch (it.kind) {
         case "text":
@@ -2161,27 +2622,25 @@ class Engine {
           return null; // interactive hit/grip zones don't define content
       }
     };
-    for (const page of this.pages) {
-      const va = page.sp.vAlign;
-      if (va !== "center" && va !== "bottom") continue;
-      if (page.footnotes.length > 0) continue;
-      const end = page.hfStart ?? page.items.length;
-      let top = Infinity;
-      let bottom = -Infinity;
-      for (let i = 0; i < end; i++) {
-        const ext = vExtent(page.items[i]);
-        if (!ext) continue;
-        if (ext.top < top) top = ext.top;
-        if (ext.bottom > bottom) bottom = ext.bottom;
-      }
-      if (!Number.isFinite(top) || !Number.isFinite(bottom)) continue;
-      const free =
-        va === "center"
-          ? (page.bodyTop + page.bodyBottom - top - bottom) / 2
-          : page.bodyBottom - bottom;
-      if (free <= 0.5) continue;
-      for (let i = 0; i < end; i++) offsetItem(page.items[i], 0, free);
+    const va = page.sp.vAlign;
+    if (va !== "center" && va !== "bottom") return;
+    if (page.footnotes.length > 0) return;
+    const end = page.hfStart ?? page.items.length;
+    let top = Infinity;
+    let bottom = -Infinity;
+    for (let i = 0; i < end; i++) {
+      const ext = vExtent(page.items[i]);
+      if (!ext) continue;
+      if (ext.top < top) top = ext.top;
+      if (ext.bottom > bottom) bottom = ext.bottom;
     }
+    if (!Number.isFinite(top) || !Number.isFinite(bottom)) return;
+    const free =
+      va === "center"
+        ? (page.bodyTop + page.bodyBottom - top - bottom) / 2
+        : page.bodyBottom - bottom;
+    if (free <= 0.5) return;
+    for (let i = 0; i < end; i++) offsetItem(page.items[i], 0, free);
   }
 
   /**
@@ -2226,6 +2685,22 @@ class Engine {
 
   // ---------- page management ----------
 
+  /** The current page is empty and a section break opened it: that
+   * section's only paragraph is its empty break mark, which takes no height,
+   * but the page is still that section's first page. A continuous section
+   * after the first opened its page only because it could not share the one
+   * before (the margin, column and number-format fallbacks in enterSection
+   * stand in for Word, which keeps it there), so its page does not count. */
+  private pageOpenedEmptyBySection(): boolean {
+    const page = this.cur;
+    const opener = page.hfSp ?? page.sp;
+    return (
+      this.pageIsEmptyAtCursor() &&
+      !page.softTop &&
+      (page.physIndex === 1 || opener.type !== "continuous")
+    );
+  }
+
   private newPage(sectionStart: boolean): void {
     const baseSp = this.sp;
     // Coalesce a section break with a preceding page break: if the previous
@@ -2235,13 +2710,18 @@ class Engine {
     // followed by an empty section-break paragraph must not insert a blank
     // page; wild-multicolumn: a hard page break before a continuous multi-col
     // section starts that section on the fresh page). Parity breaks (odd/even
-    // page) still force their own page.
+    // page) still force their own page. A page that a section break opened
+    // stays (pageOpenedEmptyBySection): it prints with that section's header
+    // and footer (an empty first section before a next-page section leaves a
+    // blank page 1, as in LibreOffice; govdocs 000007 matches Word's 32 pages).
     if (
       sectionStart &&
       this.pages.length > 0 &&
       this.cur &&
       this.cur.items.length === 0 &&
+      this.cur.footnotes.length === 0 &&
       this.pageIsEmptyAtCursor() &&
+      !this.pageOpenedEmptyBySection() &&
       (baseSp.type === undefined || baseSp.type === "nextPage" || baseSp.type === "continuous")
     ) {
       this.pages.pop();
@@ -2293,7 +2773,6 @@ class Engine {
       bodyTop: Math.abs(sp.marginTop),
       bandTop: Math.abs(sp.marginTop),
       softTop: !sectionStart,
-      openSp: baseSp,
       // Same absolute reading for a negative w:bottom, which fixes the body
       // bottom |w:bottom| above the page edge and lets text run over the
       // footer. ECMA-consistent and symmetric with bodyTop, but no probe row
@@ -2337,18 +2816,6 @@ class Engine {
     page.headerHeight = headerH;
     page.footerHeight = footerH;
 
-    if (sp.marginTop >= 0) {
-      // An all-empty-paragraph header charges its measured height like any
-      // other: us-courts-answer (compat 11, empty header, headerDistance 48px
-      // = marginTop 48px) puts Word's caption row top at 70.87 = 48 + the
-      // empty paragraph's full 18.55px default-12pt line + tcMar 3.87 + the
-      // 8pt glyph offset, to 0.1pt. The flat 7pt this branch used to charge
-      // carried no probe and was canceling against the hidden-SEQ strut
-      // oversizing the caption line (see inline.ts solidSpans).
-      page.bodyTop = Math.max(sp.marginTop, headerH > 0 ? sp.headerDistance + headerH : 0);
-      page.bandTop = page.bodyTop;
-      page.headerGrown = page.bodyTop > sp.marginTop;
-    }
     // w:docGrid: a section opening under a lines grid starts AT the body top.
     // Word reserves no grid rows for it (probe-docgrid, six sections: Word's
     // first line sits at 98.90 against a 96.00 body top under every pitch in
@@ -2370,6 +2837,23 @@ class Engine {
         sp.pageHeight - sp.marginBottom,
         footer ? sp.pageHeight - sp.footerDistance - footerH : sp.pageHeight,
       );
+    }
+
+    if (sp.marginTop >= 0) {
+      // An all-empty-paragraph header charges its measured height like any
+      // other: us-courts-answer (compat 11, empty header, headerDistance 48px
+      // = marginTop 48px) puts Word's caption row top at 70.87 = 48 + the
+      // empty paragraph's full 18.55px default-12pt line + tcMar 3.87 + the
+      // 8pt glyph offset, to 0.1pt. The flat 7pt this branch used to charge
+      // carried no probe and was canceling against the hidden-SEQ strut
+      // oversizing the caption line (see inline.ts solidSpans).
+      const headerBottom = headerH > 0 ? sp.headerDistance + headerH : 0;
+      // Reserve one default body line after the footer sets the body bottom.
+      // An oversized header may overlap the body; body text must keep flowing.
+      const minBodyHeight = this.measurer.metrics(fontOf(this.doc.styles.defaultRPr, "Calibri")).lineHeight;
+      page.bodyTop = Math.min(Math.max(sp.marginTop, headerBottom), page.bodyBottom - minBodyHeight);
+      page.bandTop = page.bodyTop;
+      page.headerGrown = page.bodyTop > sp.marginTop;
     }
 
     this.pages.push(page);
@@ -2403,12 +2887,14 @@ class Engine {
         this.balanceBottom = undefined;
       }
     }
+    this.placeNoteCarry();
   }
 
   /** Restart columns mid-page for a continuous section break. */
   private newBand(): void {
     const sp = this.sp;
     const page = this.cur;
+    page.hfSp ??= page.sp;
     page.sp = sp;
     const contentWidth = sp.pageWidth - sp.marginLeft - sp.marginRight - sp.gutter;
     const { colXs, colWidths } = computeColumns(sp, contentWidth);
@@ -2461,11 +2947,16 @@ class Engine {
     }
 
     const snap = this.snapshot();
-    // A partial page is only "shared" when it actually holds content. When the
-    // section boundary landed on a fresh page (e.g. a preceding hard page break
-    // emptied the cursor to the page top), the multi-column section starts on
-    // THAT page rather than moving to yet another fresh page.
-    const sharedPartialPage = this.y > this.cur.bodyTop + 0.01 && this.cur.items.length > 0;
+    // A section too long for the rest of a shared page still starts there:
+    // Word fills the page's remaining band and flows on (word95-check-a:
+    // 133189 and 143726 start their 2-column sections under the 1-column
+    // text, as LibreOffice prints them). Columns too narrow to hold a glyph
+    // are the exception: Word starts wild-multicolumn's 2-column sections
+    // (w:space of 250in) on a fresh page, below an otherwise empty band.
+    // The test reads the cursor, never the page's items: a streamed counting
+    // pass lays its lines without items, and must decide as the rendering
+    // pass does, or the two passes disagree on the page count.
+    const sharedPartialPage = !this.pageIsEmptyAtCursor() && this.cur.colWidths.some((width) => width <= 0);
     // Measure pass from the current (possibly shared) position.
     this.beginMeasure();
     this.layoutBlocks(section.blocks);
@@ -2565,13 +3056,16 @@ class Engine {
       bannerSlotUsed: this.bannerSlotUsed,
       counters: new Map(Array.from(this.counters, ([k, v]) => [k, [...v]])),
       seenNumIds: new Set(this.seenNumIds),
+      consumedFrames: new Set(this.consumedFrames),
       bookmarkPages: new Map(this.bookmarkPages),
       bookmarkPageIndices: new Map(this.bookmarkPageIndices),
       placedFootnotes: new Set(this.placedFootnotes),
+      noteCarry: [...this.noteCarry],
       lnCounter: this.lnCounter,
       lnLastPage: this.lnLastPage,
       lnResetEpoch: this.lnResetEpoch,
       lastRealPage: this.lastRealPage,
+      consumedAnchors: new Set(this.consumedAnchors),
     };
   }
 
@@ -2606,13 +3100,16 @@ class Engine {
     this.bannerSlotUsed = s.bannerSlotUsed;
     this.counters = s.counters;
     this.seenNumIds = s.seenNumIds;
+    this.consumedFrames = new Set(s.consumedFrames);
     this.bookmarkPages = s.bookmarkPages;
     this.bookmarkPageIndices = s.bookmarkPageIndices;
     this.placedFootnotes = s.placedFootnotes;
+    this.noteCarry = [...s.noteCarry];
     this.lnCounter = s.lnCounter;
     this.lnLastPage = s.lnLastPage;
     this.lnResetEpoch = s.lnResetEpoch;
     this.lastRealPage = s.lastRealPage;
+    this.consumedAnchors = new Set(s.consumedAnchors);
   }
 
   private nextColumn(): void {
@@ -2625,7 +3122,10 @@ class Engine {
         this.cur.bannerTop !== undefined ? (this.cur.openingColumnReserve ?? 0) : 0;
       this.lastParaSpacingAfter = 0;
       this.lastParaAfterPad = 0;
-    this.lastParaAfterPad = 0;
+      // A page whose columns changed mid-page may hold notes laid at another
+      // width across this column's foot: a continued note waits for the
+      // next page there.
+      if (this.cur.bands.length === 1) this.placeNoteCarry();
     } else {
       this.newPage(false);
     }
@@ -2672,10 +3172,12 @@ class Engine {
     const bannerReserve = this.y >= this.cur.bandTop - 0.01 ? this.bannerSlotUsed : 0;
     // Balanced band: non-final columns stop at the balance target so the
     // columns even out; the final column falls back to the true bottom.
+    const noteBottom = this.cur.bodyBottom - this.footnoteReserve(this.cur, this.col);
     if (this.balanceBottom !== undefined && this.col + 1 < this.cur.colXs.length) {
-      return this.balanceBottom - bannerReserve;
+      // The column's own notes still bound it.
+      return Math.min(this.balanceBottom, noteBottom) - bannerReserve;
     }
-    return this.cur.bodyBottom - this.footnoteReserve(this.cur, this.col) - bannerReserve;
+    return noteBottom - bannerReserve;
   }
 
   /** Word balances the columns of a multi-column section that is followed by
@@ -2715,11 +3217,13 @@ class Engine {
     // Frame layout (table cells, text boxes) swaps this.cur for a fake page
     // whose displayNumber is -1 - PAGE fields inside cells must resolve
     // against the real page being built.
-    const real = () => (engine.cur.physIndex !== -1 ? engine.cur : engine.lastRealPage ?? engine.cur);
+    // Before the first page exists (a header's table measured for the body
+    // band), a PAGE field reads as page 1.
+    const real = (): InternalPage | null => (engine.cur && engine.cur.physIndex !== -1 ? engine.cur : engine.lastRealPage ?? engine.cur ?? null);
     return {
-      pageNumber: () => real().displayNumber,
+      pageNumber: () => real()?.displayNumber ?? 1,
       totalPages: () => engine.knownTotalPages ?? engine.pages.length,
-      formatPageNumber: (n) => formatNumber(n, PAGE_FMT[real().sp.pageNumberFormat ?? "decimal"] ?? "decimal"),
+      formatPageNumber: (n) => formatNumber(n, PAGE_FMT[real()?.sp.pageNumberFormat ?? "decimal"] ?? "decimal"),
       noteMark: (type, id) => (type === "footnote" ? engine.footnoteMark(id) : engine.endnoteMark(id)),
       selfNoteMark: () => engine.selfNoteMark ?? "",
       seq: (ident, key, instr) => engine.resolveSeq(ident, key, instr),
@@ -2792,19 +3296,26 @@ class Engine {
    * SEQ fields inside the range resolve to their document-order value (the
    * pre-pass in run() assigns them before any REF is laid out). */
   private refResolving = new Set<string>();
+  private setBookmarks = new Map<string, FieldContent>();
   private refBookmarkText(name: string): string | undefined {
+    const set = this.setBookmarks.get(name);
     const runs = this.doc.refBookmarks?.get(name);
-    if (!runs) return undefined; // bookmark not captured — keep the field cache
+    if (!set && !runs) return undefined; // bookmark not captured — keep the field cache
     // A captured but zero-length range is a real (empty) bookmark: Word's REF
     // recompute shows nothing for it, so return "" (NOT undefined, which would
     // fall back to the stale cache — probe3-index-xrefs' `tbl_c1` is an empty
     // bookmark whose cache still reads "Table 1").
-    if (runs.length === 0) return "";
+    if (!set && runs?.length === 0) return "";
     if (this.refResolving.has(name)) return undefined; // circular REF chain
     this.refResolving.add(name);
     try {
+      if (set) {
+        const instruction = resolveFieldInstruction(set.instruction, this.fieldCtx(), set);
+        const value = /^\s*SET\s+(?:"[^"]+"|[^\s\\]+)\s+(?:"([^"]*)"|([^\s\\]+))/i.exec(instruction);
+        return value?.[1] ?? value?.[2] ?? "";
+      }
       let out = "";
-      for (const run of runs) {
+      for (const run of runs ?? []) {
         for (const rc of run.content) {
           if (rc.kind === "text") out += rc.text;
           else if (rc.kind === "field") out += resolveField(rc.instruction, rc.cachedResult, this.fieldCtx(), rc);
@@ -2817,108 +3328,10 @@ class Engine {
     }
   }
 
-  /** Pre-assign SEQ values in document order. A REF to a caption's `_Ref`
-   * bookmark can be laid out pages BEFORE the caption itself (gatech's
-   * table of figures on p10 references the body caption): resolving the
-   * bookmark's SEQ lazily at REF time would consume the counter out of
-   * order, so walk the document up front and pin every occurrence. */
-  private assignSeqNumbers(): void {
-    const visit = (blocks: Block[]) => {
-      for (const b of blocks) {
-        if (b.type === "paragraph") {
-          for (const c of b.children) {
-            const runs = c.type === "run" ? [c] : c.runs;
-            for (const r of runs) {
-              for (const rc of r.content) {
-                if (rc.kind !== "field") continue;
-                const parts = rc.instruction.trim().split(/\s+/);
-                if (parts[0]?.toUpperCase() === "SEQ" && parts[1]) {
-                  this.resolveSeq(parts[1], rc, rc.instruction.trim());
-                }
-              }
-            }
-          }
-        } else {
-          for (const row of b.rows) for (const cell of row.cells) visit(cell.blocks);
-        }
-      }
-    };
-    for (const s of this.doc.sections) visit(s.blocks);
-  }
-
-  /** REF `\p` position ("above"/"below") and `\r` paragraph number, keyed by
-   * the field occurrence. Word recomputes these on open; the docx cache is
-   * stale (probe3-index-xrefs' `REF … \p` caches "Table 1 below" but Word paints
-   * "above"; `REF … \r` caches "1" for an unnumbered caption Word numbers "0").
-   * Only \p/\r-switched REF fields are recorded — plain refs are untouched. */
-  private refFieldPosition = new WeakMap<object, "above" | "below">();
-  private refFieldParaNumber = new WeakMap<object, string>();
+  private refFieldPosition = new FieldMemo<"above" | "below">();
+  private refFieldParaNumber = new FieldMemo<string>();
   /** Bookmarks that body REF fields name. */
   private refTargets = new Set<string>();
-  private assignRefContext(): void {
-    // Pass 1: record each bookmark's first-seen paragraph ordinal (linear
-    // document order) and whether that paragraph carries list numbering.
-    const bmOrdinal = new Map<string, number>();
-    const bmNumbered = new Map<string, boolean>();
-    let ord = 0;
-    const scan = (blocks: Block[]) => {
-      for (const b of blocks) {
-        if (b.type === "paragraph") {
-          ord++;
-          if (b.bookmarks) {
-            for (const nm of b.bookmarks) {
-              if (!bmOrdinal.has(nm)) {
-                bmOrdinal.set(nm, ord);
-                bmNumbered.set(nm, !!b.props.numbering);
-              }
-            }
-          }
-        } else {
-          for (const row of b.rows) for (const cell of row.cells) scan(cell.blocks);
-        }
-      }
-    };
-    for (const s of this.doc.sections) scan(s.blocks);
-
-    // Pass 2: resolve each REF field's \p position (target above/below this
-    // field) and \r number against the recorded target paragraph.
-    let ord2 = 0;
-    const resolve = (blocks: Block[]) => {
-      for (const b of blocks) {
-        if (b.type === "paragraph") {
-          ord2++;
-          for (const c of b.children) {
-            const runs = c.type === "run" ? [c] : c.runs;
-            for (const r of runs) {
-              for (const rc of r.content) {
-                if (rc.kind !== "field") continue;
-                // Both REF and PAGEREF honour \p (position). PAGEREF \p shows
-                // "above"/"below" instead of the bookmark's page number.
-                const m = /^\s*(PAGE)?REF\s+([^\s\\]+)([\s\S]*)$/i.exec(rc.instruction);
-                if (!m) continue;
-                const target = m[2];
-                const rest = m[3];
-                if (!m[1]) this.refTargets.add(target);
-                const tord = bmOrdinal.get(target);
-                if (tord === undefined) continue;
-                if (/\\p(\s|$)/i.test(rest)) {
-                  this.refFieldPosition.set(rc, tord <= ord2 ? "above" : "below");
-                }
-                if (/\\r(\s|$)/i.test(rest) && !bmNumbered.get(target)) {
-                  // An unnumbered target paragraph has no list number: Word's
-                  // \r shows "0" (the index-xrefs caption is unnumbered).
-                  this.refFieldParaNumber.set(rc, "0");
-                }
-              }
-            }
-          }
-        } else {
-          for (const row of b.rows) for (const cell of row.cells) resolve(cell.blocks);
-        }
-      }
-    };
-    for (const s of this.doc.sections) resolve(s.blocks);
-  }
 
   /** Precompute STYLEREF page-awareness. Word recomputes a header/footer STYLEREF
    * field on open: it shows the text of the first paragraph of the referenced
@@ -3070,103 +3483,49 @@ class Engine {
     return carry;
   }
 
-  /** SEQ counters keyed by identifier; each field occurrence keeps its
-   * first-assigned value so paragraph re-breaks don't double-count. */
   private seqCounters = new Map<string, number>();
-  private seqAssigned = new WeakMap<object, string>();
+  private seqAssigned = new FieldMemo<string>();
   private resolveSeq(ident: string, key: object, instr: string): string {
-    const prior = this.seqAssigned.get(key);
-    if (prior !== undefined) return prior;
-    const rMatch = /\\r\s+(\d+)/.exec(instr);
-    const repeat = /\\c(\s|$)/.test(instr);
-    let n: number;
-    if (rMatch) n = parseInt(rMatch[1], 10);
-    else if (repeat) n = this.seqCounters.get(ident) ?? 1;
-    else n = (this.seqCounters.get(ident) ?? 0) + 1;
-    this.seqCounters.set(ident, n);
-    const fmt = /\\\*\s+(\w+)/.exec(instr)?.[1]?.toLowerCase();
-    const text =
-      fmt === "roman" ? formatNumber(n, "lowerRoman")
-      : fmt === "alphabetic" ? formatNumber(n, "lowerLetter")
-      : String(n);
-    this.seqAssigned.set(key, text);
-    return text;
+    return assignSeq(this.seqAssigned, this.seqCounters, ident, key, instr);
   }
 
   // ---------- footnotes / endnotes ----------
 
-  /**
-   * Marks are numbered by document order of their references, not layout
-   * order. w:numRestart's "eachSect" value resets the running counter to
-   * that section's own numStart when the section begins — cheap to honor
-   * here since sections are already visited in order. "eachPage" is NOT
-   * honored: numbers are assigned in this one document-order pass before
-   * pagination runs, so which page a note lands on isn't known yet; the
-   * value round-trips (parse/section.ts, setFootnoteOptions/
-   * setEndnoteOptions) but the layout keeps counting continuously.
-   */
-  private assignNoteNumbers(): void {
-    const sp0 = this.doc.sections[0]?.props;
-    let fnCounter = (sp0?.footnoteNumStart ?? 1) - 1;
-    let enCounter = (sp0?.endnoteNumStart ?? 1) - 1;
-    const visit = (blocks: Block[]) => {
-      for (const b of blocks) {
-        if (b.type === "paragraph") {
-          for (const c of b.children) {
-            const runs = c.type === "run" ? [c] : c.runs;
-            for (const r of runs) {
-              for (const rc of r.content) {
-                if (rc.kind !== "noteRef" || rc.self || rc.customMarkFollows) continue;
-                if (rc.noteType === "footnote" && this.doc.footnotes.has(rc.id) && !this.footnoteNumbers.has(rc.id)) {
-                  this.footnoteNumbers.set(rc.id, ++fnCounter);
-                } else if (rc.noteType === "endnote" && this.doc.endnotes.has(rc.id) && !this.endnoteNumbers.has(rc.id)) {
-                  this.endnoteNumbers.set(rc.id, ++enCounter);
-                }
-              }
-            }
-          }
-        } else {
-          for (const row of b.rows) for (const cell of row.cells) visit(cell.blocks);
-        }
-      }
-    };
-    const sections = this.doc.sections;
-    for (const s of sections) {
-      if (s !== sections[0]) {
-        if (s.props.footnoteNumRestart === "eachSect") fnCounter = (s.props.footnoteNumStart ?? 1) - 1;
-        if (s.props.endnoteNumRestart === "eachSect") enCounter = (s.props.endnoteNumStart ?? 1) - 1;
-      }
-      visit(s.blocks);
-    }
-  }
-
   private footnoteMark(id: number): string {
     const n = this.footnoteNumbers.get(id);
+    if (typeof n === "string") return n;
     if (n === undefined) return "";
     return formatNoteMark(n, this.sp.footnoteNumFmt ?? "decimal");
   }
 
   private endnoteMark(id: number): string {
     const n = this.endnoteNumbers.get(id);
+    if (typeof n === "string") return n;
     if (n === undefined) return "";
     return formatNoteMark(n, this.sp.endnoteNumFmt ?? "lowerRoman");
   }
 
-  /** Bottom-of-body space held by this column's footnotes (separator included).
-   * Capped so a pathological footnote can't push bodyBottom above bodyTop. */
+  /** Body-fill reserve for the separator above a column's footnotes. */
   private noteSeparatorReserve(page: InternalPage): number {
     return page.colXs.length > 1 ? MULTI_COL_NOTE_SEP_RESERVE : NOTE_SEP_RESERVE;
   }
 
+  /** The most a column's note area may take, separator reserve included. The
+   * body keeps the rest of the page, so a long note continues on the next
+   * page and never pushes bodyBottom above bodyTop. */
+  private noteAreaCap(page: InternalPage): number {
+    return (page.bodyBottom - page.bodyTop) * NOTE_AREA_SHARE;
+  }
+
+  /** Bottom-of-body space held by this column's footnotes (separator included). */
   private footnoteReserve(page: InternalPage, column: number): number {
     const height = page.footnoteH[column] ?? 0;
     if (height === 0) return 0;
-    const full = this.noteSeparatorReserve(page) + height;
-    return Math.min(full, (page.bodyBottom - page.bodyTop) * 0.9);
+    return Math.min(this.noteSeparatorReserve(page) + height, this.noteAreaCap(page));
   }
 
   /** Footnote content laid out at the current column width (cached). */
-  private measureFootnote(id: number): { items: PageItem[]; height: number } {
+  private measureFootnote(id: number): NotePart {
     const width = this.colWidth;
     const key = `${id}@${Math.round(width)}`;
     let laid = this.noteCache.get(key);
@@ -3176,52 +3535,72 @@ class Engine {
       this.selfNoteMark = this.footnoteMark(id);
       const snapshot = new Map(Array.from(this.counters, ([k, v]) => [k, [...v]]));
       const seenSnapshot = new Set(this.seenNumIds);
-      laid = this.layoutFrame(blocks, width, this.fieldCtx());
+      const frame = this.layoutFrame(blocks, width, this.fieldCtx());
       this.counters = snapshot;
       this.seenNumIds = seenSnapshot;
       this.selfNoteMark = prevSelf;
+      laid = { items: frame.items, height: frame.height, cuts: noteCuts(frame.items, frame.height), id, width };
       this.noteCache.set(key, laid);
     }
     return laid;
   }
 
+  /** The footnotes that these references bring, in order, without the ones
+   * a page already holds. */
+  private newNotes(refs: Iterable<{ noteId?: number }>): NotePart[] {
+    const seen = new Set<number>();
+    const notes: NotePart[] = [];
+    for (const { noteId } of refs) {
+      if (noteId === undefined || seen.has(noteId) || this.placedFootnotes.has(noteId)) continue;
+      if (!this.doc.footnotes.has(noteId)) continue;
+      seen.add(noteId);
+      notes.push(this.measureFootnote(noteId));
+    }
+    return notes;
+  }
+
+  /** The lowest point a body line may reach in a column whose notes already
+   * take `used` px, when the line brings `notes` with it. A note that does not
+   * fit whole splits, so the line needs room only for the earlier notes and
+   * the first piece of the last note. -Infinity when even that does not fit,
+   * or when a note in this column already continues on the next one: the
+   * line then moves to the next column or page. */
+  private noteLineLimit(page: InternalPage, used: number, notes: NotePart[], carrying: boolean): number {
+    if (carrying) return Number.NEGATIVE_INFINITY;
+    let need = used + notes[notes.length - 1].cuts[0];
+    for (const note of notes.slice(0, -1)) need += note.height;
+    const reserve = this.noteSeparatorReserve(page) + need;
+    if (reserve > this.noteAreaCap(page) + 0.01) return Number.NEGATIVE_INFINITY;
+    return page.bodyBottom - reserve;
+  }
+
+  /** How much higher than the current body bottom a line or row must end so
+   * that the footnotes it references can start on this page. */
+  private pendingNotesReserve(notes: NotePart[]): number {
+    if (notes.length === 0) return 0;
+    const page = this.cur;
+    const used = page.footnoteH[this.col] ?? 0;
+    const limit = this.noteLineLimit(page, used, notes, this.noteCarry.length > 0);
+    return page.bodyBottom - this.footnoteReserve(page, this.col) - limit;
+  }
+
   /** Extra bottom reserve this line would add if placed on the current page. */
   private pendingNoteHeight(line: LineBox): number {
-    let h = 0;
-    for (const span of line.spans) {
-      if (span.noteId === undefined || this.placedFootnotes.has(span.noteId)) continue;
-      if (!this.doc.footnotes.has(span.noteId)) continue;
-      h += this.measureFootnote(span.noteId).height;
-    }
-    if (h > 0 && (this.cur.footnoteH[this.col] ?? 0) === 0) {
-      h += this.noteSeparatorReserve(this.cur);
-    }
-    return h;
+    return this.pendingNotesReserve(this.newNotes(line.spans));
   }
 
   /** Unplaced-footnote reserve for a laid row (mirror of pendingNoteHeight
    * for body lines): a row referencing notes must fit above the space those
    * notes will claim. */
   private rowNoteHeight(laid: { cells: { items: PageItem[] }[] }): number {
-    let h = 0;
-    const seen = new Set<number>();
-    for (const cell of laid.cells) {
-      for (const it of cell.items) {
-        if (it.kind !== "text" || it.noteId === undefined) continue;
-        if (seen.has(it.noteId) || this.placedFootnotes.has(it.noteId)) continue;
-        if (!this.doc.footnotes.has(it.noteId)) continue;
-        seen.add(it.noteId);
-        h += this.measureFootnote(it.noteId).height;
-      }
-    }
-    if (h > 0 && (this.cur.footnoteH[this.col] ?? 0) === 0) {
-      h += this.noteSeparatorReserve(this.cur);
-    }
-    return h;
+    const refs = laid.cells.flatMap((cell) => cell.items.filter((it) => it.kind === "text"));
+    return this.pendingNotesReserve(this.newNotes(refs));
   }
 
-  /** Bind a footnote's content to the page carrying its reference line. */
-  private registerFootnote(id: number, page: InternalPage): void {
+  /** Bind a footnote's content to the page carrying its reference line, which
+   * ends at `refBottom`. A note that does not fit below that line splits, and
+   * the rest continues in the next column or page. */
+  private registerFootnote(id: number, page: InternalPage, refBottom: number): void {
     if (this.placedFootnotes.has(id) || !this.doc.footnotes.has(id)) return;
     // Lines emitted into frames (table cells) target a fake page; the real
     // page is the engine's current one.
@@ -3230,39 +3609,178 @@ class Engine {
     this.placedFootnotes.add(id);
     const laid = this.measureFootnote(id);
     const column = Math.min(this.col, target.colXs.length - 1);
-    target.footnotes.push({ ...laid, column });
-    target.footnoteH[column] = (target.footnoteH[column] ?? 0) + laid.height;
+    const room =
+      Math.min(this.noteAreaCap(target), target.bodyBottom - refBottom) - this.noteSeparatorReserve(target);
+    this.addNotePart(target, column, laid, room, false);
+  }
+
+  /** Put a note part in a column's note area, which holds at most `room` px
+   * of notes. A part that does not fit splits at a line, and what is left
+   * continues in the next column or page. With `force`, the column takes at
+   * least the part's first piece, so a continued note always moves on. */
+  private addNotePart(page: InternalPage, column: number, part: NotePart, room: number, force: boolean): void {
+    const used = page.footnoteH[column] ?? 0;
+    let keep: NotePart | undefined;
+    let rest: NotePart | undefined;
+    if (this.noteCarry.length > 0) {
+      // An earlier note already continues: later notes follow it.
+      rest = part;
+    } else if (part.height <= room - used + 0.01) {
+      keep = part;
+    } else {
+      const split = splitNote(part, room - used, force);
+      keep = split?.keep;
+      rest = split?.rest;
+      // A forced part with no line to split at stays whole: it is taller
+      // than any page can hold, and moving it on would add pages forever.
+      if (!split && force) keep = part;
+      else if (!split) rest = part;
+    }
+    if (keep) {
+      page.footnotes.push({
+        items: keep.items,
+        height: keep.height,
+        column,
+        x: page.colXs[column],
+        width: page.colWidths[column],
+        continued: keep.continued,
+      });
+      page.footnoteH[column] = used + keep.height;
+    }
+    if (rest) this.noteCarry.push(rest);
+  }
+
+  /** Start the current column's note area with the notes that continue from
+   * the previous column or page. */
+  private placeNoteCarry(): void {
+    if (this.noteCarry.length === 0) return;
+    const page = this.cur;
+    const parts = this.noteCarry;
+    this.noteCarry = [];
+    // The column starts at this.y: below a banner or an earlier band.
+    const room = Math.min(this.noteAreaCap(page), page.bodyBottom - this.y) - this.noteSeparatorReserve(page);
+    for (const part of parts) {
+      const fitted = Math.abs(part.width - this.colWidth) > 1 ? this.relayNotePart(part) : part;
+      this.addNotePart(page, this.col, fitted, room, (page.footnoteH[this.col] ?? 0) === 0);
+    }
+  }
+
+  /** A continued note part laid out again at the current column's width: the
+   * whole note at this width, from the first line that holds content the part
+   * still has to show. Text and pictures that an earlier column showed are
+   * left out; a text item that starts in shown text keeps only its rest. */
+  private relayNotePart(part: NotePart): NotePart {
+    // Source text still to show, by w:t, and the pictures still to show.
+    const left = new Map<XmlElement, [number, number][]>();
+    const pictures = new Set<XmlElement>();
+    for (const it of part.items) {
+      if (it.kind === "image" && it.src) pictures.add(it.src);
+      if (it.kind !== "text" || !it.src?.t) continue;
+      const ranges = left.get(it.src.t) ?? [];
+      ranges.push([it.src.offset, it.src.offset + it.text.length]);
+      left.set(it.src.t, ranges);
+    }
+    /** The first character of a text item still to show, or -1. */
+    const firstLeft = (it: TextItem): number => {
+      if (!it.src?.t) return -1;
+      const from = it.src.offset;
+      const to = from + it.text.length;
+      let first = -1;
+      for (const [a, b] of left.get(it.src.t) ?? []) {
+        if (a < to && b > from) {
+          const start = Math.max(a, from);
+          if (first === -1 || start < first) first = start;
+        }
+      }
+      return first;
+    };
+    const stillToShow = (it: PageItem): boolean =>
+      it.kind === "text" ? firstLeft(it) !== -1 : it.kind === "image" && !!it.src && pictures.has(it.src);
+    const full = this.measureFootnote(part.id);
+    let top = Number.POSITIVE_INFINITY;
+    for (const it of full.items) if (stillToShow(it)) top = Math.min(top, itemTop(it));
+    if (top === Number.POSITIVE_INFINITY) return part;
+    const items: PageItem[] = [];
+    for (const it of full.items) {
+      if (itemTop(it) < top - 0.5) continue;
+      const identified = (it.kind === "text" && !!it.src?.t) || (it.kind === "image" && !!it.src);
+      if (identified && !stillToShow(it)) continue;
+      const copy = { ...it };
+      if (copy.kind === "text" && copy.src) {
+        const skip = firstLeft(copy) - copy.src.offset;
+        if (skip > 0) {
+          const shift = this.measurer.width(copy.text.slice(0, skip), copy.font, copy.props.letterSpacing);
+          copy.text = copy.text.slice(skip);
+          copy.x += shift;
+          copy.width -= shift;
+          copy.src = { ...copy.src, offset: copy.src.offset + skip };
+        }
+      }
+      offsetItem(copy, 0, -top);
+      items.push(copy);
+    }
+    const height = full.height - top;
+    return { items, height, cuts: noteCuts(items, height), continued: true, id: part.id, width: full.width };
+  }
+
+  /** Fill further columns and pages until every continued note is placed
+   * (the body has ended). */
+  private flushNoteCarry(): void {
+    while (this.noteCarry.length > 0) this.nextColumn();
+  }
+
+  /** The post-passes that complete a page once no later block can touch it:
+   * `total` is the document's page count, for its NUMPAGES fields. */
+  private finishPage(page: InternalPage, total: number): void {
+    this.sp = page.sp;
+    this.emitFootnoteArea(page);
+    this.emitColumnSeparatorsOn(page);
+    this.finalizePageHeadersFooters(page, total, true);
+    this.rewritePageRefs([page]);
+    this.applyVAlign(page);
   }
 
   /** Stack each column's footnotes upward from bodyBottom, under a short rule. */
   private emitFootnoteAreas(): void {
-    for (const page of this.pages) {
-      if (page.footnotes.length === 0) continue;
-      for (let column = 0; column < page.colXs.length; column++) {
-        const notes = page.footnotes.filter((note) => note.column === column);
-        if (notes.length === 0) continue;
-        const x0 = page.colXs[column];
-        const separatorHeight =
-          this.doc.footnoteSeparator.length > 0
-            ? this.layoutFrame(this.doc.footnoteSeparator, page.colWidths[column], this.fieldCtx()).height
-            : NOTE_SEP_H;
-        let y = page.bodyBottom - (page.footnoteH[column] ?? 0) - separatorHeight;
-        page.items.push({
-          kind: "edge",
-          x1: x0,
-          y1: y + NOTE_SEP_H * 0.6,
-          x2: x0 + Math.min(NOTE_SEP_LEN, page.colWidths[column]),
-          y2: y + NOTE_SEP_H * 0.6,
-          border: { style: "single", width: 0.75, color: "#000000", space: 0 },
-        });
-        y += separatorHeight;
-        for (const note of notes) {
-          for (const it of note.items) {
-            offsetItem(it, x0, y);
-            page.items.push(it);
-          }
-          y += note.height;
+    for (const page of this.pages) this.emitFootnoteArea(page);
+  }
+
+  private emitFootnoteArea(page: InternalPage): void {
+    if (page.footnotes.length === 0) return;
+    // Every column that holds notes, also one of an earlier band whose
+    // columns the page's last band no longer has.
+    const columns = Math.max(page.colXs.length, ...page.footnotes.map((note) => note.column + 1));
+    for (let column = 0; column < columns; column++) {
+      const notes = page.footnotes.filter((note) => note.column === column);
+      if (notes.length === 0) continue;
+      const x0 = notes[0].x;
+      const width = notes[0].width;
+      // A note area that opens with a continued note uses the continuation
+      // separator: Word draws it across the whole column.
+      const continued = notes[0].continued === true;
+      const separator = continued ? this.doc.footnoteContinuationSeparator : this.doc.footnoteSeparator;
+      const separatorHeight =
+        separator.length > 0 ? this.layoutFrame(separator, width, this.fieldCtx()).height : NOTE_SEP_H;
+      const ruleLength = continued ? width : Math.min(NOTE_SEP_LEN, width);
+      let y = page.bodyBottom - (page.footnoteH[column] ?? 0) - separatorHeight;
+      page.items.push({
+        kind: "edge",
+        x1: x0,
+        y1: y + NOTE_SEP_H * 0.6,
+        x2: x0 + ruleLength,
+        y2: y + NOTE_SEP_H * 0.6,
+        border: { style: "single", width: 0.75, color: "#000000", space: 0 },
+      });
+      y += separatorHeight;
+      for (const note of notes) {
+        // Copies: the note cache keeps its frame coordinates for a later
+        // relayNotePart.
+        for (const it of note.items) {
+          const copy = { ...it };
+          offsetItem(copy, note.x, y);
+          page.items.push(copy);
         }
+        y += note.height;
       }
     }
   }
@@ -3275,25 +3793,27 @@ class Engine {
    * ruled only when the column to its right received content (Word paints no
    * rule beside a trailing empty column). */
   private emitColumnSeparators(): void {
-    for (const page of this.pages) {
-      for (let bi = 0; bi < page.bands.length; bi++) {
-        const band = page.bands[bi];
-        if (!band.sep || band.colXs.length < 2) continue;
-        const contentBottom = Math.max(...band.bottoms);
-        const bottom = bi + 1 < page.bands.length ? page.bands[bi + 1].top : contentBottom;
-        if (bottom <= band.top + 0.01) continue;
-        for (let i = 0; i + 1 < band.colXs.length; i++) {
-          if (band.bottoms[i + 1] <= 0) continue;
-          const x = (band.colXs[i] + band.colWidths[i] + band.colXs[i + 1]) / 2;
-          page.items.push({
-            kind: "edge",
-            x1: x,
-            y1: band.top,
-            x2: x,
-            y2: bottom,
-            border: { style: "single", width: 1, color: "#000000", space: 0 },
-          });
-        }
+    for (const page of this.pages) this.emitColumnSeparatorsOn(page);
+  }
+
+  private emitColumnSeparatorsOn(page: InternalPage): void {
+    for (let bi = 0; bi < page.bands.length; bi++) {
+      const band = page.bands[bi];
+      if (!band.sep || band.colXs.length < 2) continue;
+      const contentBottom = Math.max(...band.bottoms);
+      const bottom = bi + 1 < page.bands.length ? page.bands[bi + 1].top : contentBottom;
+      if (bottom <= band.top + 0.01) continue;
+      for (let i = 0; i + 1 < band.colXs.length; i++) {
+        if (band.bottoms[i + 1] <= 0) continue;
+        const x = (band.colXs[i] + band.colWidths[i] + band.colXs[i + 1]) / 2;
+        page.items.push({
+          kind: "edge",
+          x1: x,
+          y1: band.top,
+          x2: x,
+          y2: bottom,
+          border: { style: "single", width: 1, color: "#000000", space: 0 },
+        });
       }
     }
   }
@@ -3301,7 +3821,7 @@ class Engine {
   /** Endnotes flow after the last body block, under their own separator. */
   private placeEndnotes(): void {
     if (this.endnoteNumbers.size === 0 || this.pages.length === 0) return;
-    const ids = [...this.endnoteNumbers.entries()].sort((a, b) => a[1] - b[1]).map(([id]) => id);
+    const ids = [...this.endnoteNumbers.keys()];
     if (this.y + NOTE_SEP_H > this.bodyBottom) this.nextColumn();
     const x0 = this.colX;
     const sepY = this.y + NOTE_SEP_H * 0.6;
@@ -3364,6 +3884,14 @@ class Engine {
         await yieldToMain(signal);
         sliceStart = performance.now();
       }
+    }
+  }
+
+  private async layoutBlocksStream(blocks: Block[]): Promise<void> {
+    this.prepareBlockFlow(0);
+    for (let i = 0; i < blocks.length; i++) {
+      this.layoutBlock(blocks, i);
+      if (this.pages.length - 1 > (this.stream as { flushed: number }).flushed) await this.flushPages();
     }
   }
 
@@ -3456,9 +3984,47 @@ class Engine {
           this.y += paraProps.spacingAfter ?? 0; // phase23's 2 x 19.4
           this.cur.openingReserved = true;
         }
-      } else {
+      } else if (!this.placeFramedTable(block, blocks, i)) {
         this.placeTable(block);
       }
+  }
+
+  /** A table inside a positioned frame (every cell paragraph carries the
+   * frame's framePr): it is laid inside the frame with the frame's other
+   * blocks. Returns false for a table in normal flow. */
+  private placeFramedTable(tbl: Table, siblings: Block[], index: number): boolean {
+    if (this.cur.physIndex === -1) return false;
+    const fr = this.blockFrame(tbl);
+    if (fr?.w === undefined) return false;
+    if (this.consumedFrames.has(tbl)) return true; // placed by a paragraph's lookahead
+    if (fr.wrap === "notBeside" && this.cur.colXs.length > 1 && fr.w > this.colWidth + 1) return false;
+    if (this.continuesFrame(siblings[index - 1], tbl)) return true;
+    this.flushBannerBand();
+    this.clearBannerSlot();
+    this.placeFrameStart(tbl, fr, siblings, index);
+    return true;
+  }
+
+  /** Place the frame that starts at `siblings[index]`. A page- or
+   * margin-anchored frame goes with the paragraph after it: when that
+   * paragraph's first line starts the next page, the frame goes there too
+   * (GovDocs 001876: a caption frame printed on the page before its chart's
+   * text, over a table). */
+  private placeFrameStart(first: Block, fr: ResolvedFrame, siblings: Block[] | undefined, index: number | undefined): void {
+    const group = this.frameGroup(first, siblings, index);
+    const after = siblings && index !== undefined ? siblings[index + group.length] : undefined;
+    if (fr.yAlign !== "inline" && (fr.vAnchor === "page" || fr.vAnchor === "margin") && after?.type === "paragraph" && !this.pageIsEmptyAtCursor()) {
+      const np = this.doc.effectiveParaProps(after);
+      const lines = breakParagraph(this.doc, this.measurer, after, this.colWidth, this.fieldCtx(), undefined, undefined, this.sp.docGridLinePitch, LOOKAHEAD_BREAK).lines;
+      const top = this.y + Math.max(this.lastParaSpacingAfter, np.spacingBefore ?? 0) - this.lastParaSpacingAfter;
+      if (np.pageBreakBefore || leadingBreakOf(after)?.type === "page") {
+        this.newPage(false);
+        // This page stands for the follower's leading break: placeParagraph
+        // does not break again (see openedForLeadingBreak).
+        this.cur.openedForLeadingBreak = true;
+      } else if (lines.length > 0 && top + openingHeight(lines, np) > this.bodyBottom + 0.25) this.nextColumn();
+    }
+    this.placeFrame(group, fr);
   }
 
   // ---------- numbering ----------
@@ -3580,14 +4146,22 @@ class Engine {
 
   /** Shapes already emitted by a preceding paragraph's lookahead (Word's
    * anchor reflow: the float keeps its first-pass position while earlier
-   * lines move below it). */
-  private consumedAnchors = new WeakSet<Shape>();
+   * lines move below it). A section's measure pass consumes them too, so the
+   * set is part of the layout snapshot: restoring the items a lookahead drew
+   * without restoring the set left the shape drawn nowhere (GovDocs 083839:
+   * a square-wrapped box in a balanced 3-column section). */
+  private consumedAnchors = new Set<Shape>();
   /** Consumed shapes whose own paragraph is still ahead. */
   private anchorsAhead = new Set<Shape>();
+  /** Set by emitAnchors when it moved a paragraph-positioned object up to
+   * keep it on the page (see keepOnPage). */
+  private anchorPushedUp = false;
 
   /** Frame paragraphs already placed by a preceding paragraph's lookahead
-   * (page/margin-anchored frames reflow earlier content around them). */
-  private consumedFrames = new WeakSet<object>();
+   * (page/margin-anchored frames reflow earlier content around them). Part
+   * of the layout snapshot, so a section that column balancing lays again
+   * places its frames again. */
+  private consumedFrames = new Set<object>();
 
   /** Line bounds callback honoring this page's floating-image exclusions.
    * `frame` overrides the target page and column box (table-cell frames:
@@ -3689,56 +4263,89 @@ class Engine {
    * anchor position (hAnchor/vAnchor + x/y), its content laid out at the frame
    * width, and a wrap float registered so surrounding body text flows around it
    * (staging-frames: page/margin/text-anchored callout boxes with wrap=around).
+   * `blocks` is the whole frame: adjacent blocks with equal frame properties
+   * (see frameGroup), stacked one under another inside it.
    */
-  private placeFrameParagraph(para: Paragraph, fr: ResolvedFrame): void {
+  private placeFrame(blocks: Block[], fr: ResolvedFrame): void {
     const sp = this.sp;
     const contentW = Math.max(8, fr.w ?? 0);
     const ox = this.frameOriginX(fr, contentW);
-    // Vertical origin (frame top) from the anchor.
+    // Inline-y frames start at the flow cursor, overriding vAnchor and y.
     let oy: number;
-    switch (fr.vAnchor) {
-      case "page":
-        oy = fr.y;
-        break;
-      case "margin":
-        oy = sp.marginTop + fr.y;
-        break;
-      default:
-        oy = this.y + fr.y; // text / paragraph travel with the current cursor
-        break;
+    if (fr.yAlign === "inline") {
+      oy = this.y;
+    } else {
+      switch (fr.vAnchor) {
+        case "page":
+          oy = fr.y;
+          break;
+        case "margin":
+          oy = sp.marginTop + fr.y;
+          break;
+        default:
+          oy = this.y + fr.y; // text / paragraph travel with the current cursor
+          break;
+      }
     }
-    const laid = this.layoutFrame([para], contentW, this.fieldCtx(), { x: ox, y: oy });
+    const laid = this.layoutFrame(blocks, contentW, this.fieldCtx(), { x: ox, y: oy });
     const height =
       fr.hRule === "exact" && fr.h !== undefined
         ? fr.h
         : fr.hRule === "atLeast" && fr.h !== undefined
           ? Math.max(fr.h, laid.height)
           : laid.height;
+    // w:yAlign puts a page- or margin-anchored frame at the top, center or
+    // bottom of that area by its height, in place of w:y (Word 95 file
+    // 165082: an exact-height box at the bottom of the margin printed over
+    // the page's top text).
+    if ((fr.yAlign === "top" || fr.yAlign === "center" || fr.yAlign === "bottom") && (fr.vAnchor === "page" || fr.vAnchor === "margin")) {
+      const top = fr.vAnchor === "page" ? 0 : Math.abs(sp.marginTop);
+      const bottom = fr.vAnchor === "page" ? sp.pageHeight : sp.pageHeight - Math.abs(sp.marginBottom);
+      if (fr.yAlign === "center") oy = (top + bottom - height) / 2;
+      else if (fr.yAlign === "bottom") oy = bottom - height;
+      else oy = top;
+    }
+    oy = anchorPositionOnPage(oy, height, sp.pageHeight);
     // Word paints an exact/atLeast frame's paragraph box to the FRAME's height,
     // not the content height: probe2-dropcaps-frames' pull-quote (h=1000tw
     // exact, two lines of text) fills and rules the whole 50pt box, leaving
-    // empty shaded space under the text. Stretch the paragraph decorations by
-    // the surplus: the full-width shading rect grows, the bottom rule moves
-    // down, and the side rules extend. Content items are untouched.
+    // empty shaded space under the text. Stretch the last paragraph's
+    // decorations by the surplus: its full-width shading rect grows, the
+    // bottom rule moves down, and the side rules extend. Content items,
+    // a table's fills and rules among them, are untouched.
     const surplus = height - laid.height;
     if (surplus > 0.5) {
+      const isSideRule = (it: PageItem): it is LineEdgeItem =>
+        it.kind === "edge" && !it.role && Math.abs(it.x1 - it.x2) < 0.01 && Math.abs(it.y1 - it.y2) >= 0.01;
+      const isFullRule = (it: PageItem): it is LineEdgeItem =>
+        it.kind === "edge" && !it.role && Math.abs(it.y1 - it.y2) < 0.01 && Math.abs(it.x2 - it.x1) >= contentW - 8;
+      const isFullRect = (it: PageItem): it is RectItem => it.kind === "rect" && !it.role && it.width >= contentW - 4;
+      let rectBottom = -Infinity;
+      let ruleY = -Infinity;
+      let sideBottom = -Infinity;
       for (const it of laid.items) {
-        if (it.kind === "rect" && it.width >= contentW - 4) {
+        if (isFullRect(it)) rectBottom = Math.max(rectBottom, it.y + it.height);
+        else if (isFullRule(it) && it.y1 > laid.height / 2) ruleY = Math.max(ruleY, it.y1);
+        else if (isSideRule(it)) sideBottom = Math.max(sideBottom, it.y2);
+      }
+      for (const it of laid.items) {
+        if (isFullRect(it) && Math.abs(it.y + it.height - rectBottom) < 0.01) {
           it.height += surplus;
-        } else if (it.kind === "edge") {
-          const horizontal = Math.abs(it.y1 - it.y2) < 0.01;
-          if (horizontal && it.y1 > laid.height / 2 && Math.abs(it.x2 - it.x1) >= contentW - 8) {
-            it.y1 += surplus;
-            it.y2 += surplus;
-          } else if (!horizontal && Math.abs(it.x1 - it.x2) < 0.01 && it.y2 - it.y1 >= laid.height * 0.5) {
-            it.y2 += surplus;
-          }
+        } else if (isFullRule(it) && Math.abs(it.y1 - ruleY) < 0.01) {
+          it.y1 += surplus;
+          it.y2 += surplus;
+        } else if (isSideRule(it) && Math.abs(it.y2 - sideBottom) < 0.01) {
+          it.y2 += surplus;
         }
       }
     }
+    // An exact height clips the frame: Word hides what passes the frame's
+    // bottom (probe2-dropcaps-frames--v05: the 50pt quote frame cuts its
+    // picture and shading off at its bottom edge, above "Body paragraph 2").
+    const clipBottom = fr.hRule === "exact" && fr.h !== undefined ? oy + height : undefined;
     for (const it of laid.items) {
       offsetItem(it, ox, oy);
-      this.cur.items.push(it);
+      if (clipBottom === undefined || clipToBottom(it, oy, clipBottom)) this.cur.items.push(it);
     }
     // wrap=around/auto/tight/through -> body wraps both sides (square);
     // notBeside -> body clears the frame vertically (topAndBottom); none -> no float.
@@ -3757,6 +4364,83 @@ class Engine {
       });
       this.floats.set(this.cur, list);
     }
+  }
+
+  /** A paragraph's positioned frame when it rides with the text and has a width. */
+  private textFrame(block: Block | undefined): ResolvedFrame | undefined {
+    if (block?.type !== "paragraph") return undefined;
+    const props = this.doc.effectiveParaProps(block);
+    if (!props.frame || props.dropCap) return undefined;
+    const fr = this.resolveFrame(props.frame);
+    return fr.w !== undefined && (fr.yAlign === "inline" || fr.vAnchor === "text" || fr.vAnchor === "paragraph") ? fr : undefined;
+  }
+
+  /** The positioned frame a block belongs to: a paragraph's own framePr (a
+   * drop cap is no such frame), or, for a table in normal flow, the framePr
+   * that every paragraph of its cells carries (a table inside a frame). */
+  private blockFrame(block: Block): ResolvedFrame | undefined {
+    if (block.type === "paragraph") {
+      const props = this.doc.effectiveParaProps(block);
+      return props.frame && !props.dropCap ? this.resolveFrame(props.frame) : undefined;
+    }
+    if (block.props.floating) return undefined;
+    let frame: ResolvedFrame | undefined;
+    for (const row of block.rows) {
+      for (const cell of row.cells) {
+        for (const b of cell.blocks) {
+          if (b.type !== "paragraph") return undefined;
+          const own = this.blockFrame(b);
+          if (!own || (frame && !sameFrame(frame, own))) return undefined;
+          frame = own;
+        }
+      }
+    }
+    return frame;
+  }
+
+  /** Whether `block` continues the frame of the block before it. Word stacks
+   * adjacent paragraphs with equal frame properties in ONE frame, one under
+   * another (ECMA-376 17.3.1.11 framePr); a section break ends the frame. */
+  private continuesFrame(prev: Block | undefined, block: Block): boolean {
+    if (!prev || (prev.type === "paragraph" && prev.sectionBreak)) return false;
+    const a = this.blockFrame(prev);
+    const b = a && this.blockFrame(block);
+    return !!a && !!b && sameFrame(a, b);
+  }
+
+  /** The frame that `block` starts when it is a page- or margin-anchored
+   * frame that wraps text and is not placed yet: Word flows the content
+   * before such a frame around it (staging-frames p1). */
+  private pageFrameAhead(block: Block | undefined, prev: Block | undefined): ResolvedFrame | undefined {
+    if (!block || this.consumedFrames.has(block)) return undefined;
+    if (this.continuesFrame(prev, block)) return undefined;
+    const fr = this.blockFrame(block);
+    if (fr?.w === undefined || fr.yAlign === "inline" || fr.wrap === "none" || (fr.vAnchor !== "page" && fr.vAnchor !== "margin")) return undefined;
+    if (fr.wrap === "notBeside" && this.cur.colXs.length > 1 && fr.w > this.colWidth + 1) return undefined;
+    return fr;
+  }
+
+  /** The blocks of the frame that starts at `siblings[index]`. */
+  private frameGroup(first: Block, siblings: Block[] | undefined, index: number | undefined): Block[] {
+    const group = [first];
+    if (!siblings || index === undefined || siblings[index] !== first) return group;
+    for (let i = index + 1; i < siblings.length && this.continuesFrame(siblings[i - 1], siblings[i]); i++) {
+      group.push(siblings[i]);
+    }
+    return group;
+  }
+
+  /** Whether a frame of the run of text-riding frame paragraphs from `index`
+   * would reach past the body bottom at the cursor. A frame of no declared
+   * height is not checked. */
+  private textFrameRunOverflows(siblings: Block[] | undefined, index: number | undefined): boolean {
+    if (!siblings || index === undefined) return false;
+    for (let i = index; i < siblings.length; i++) {
+      const fr = this.textFrame(siblings[i]);
+      if (!fr) return false;
+      if (fr.h !== undefined && this.y + (fr.yAlign === "inline" ? 0 : fr.y) + fr.h > this.bodyBottom + 0.01) return true;
+    }
+    return false;
   }
 
   /** Fill framePr defaults after the (now attribute-wise) style cascade. A
@@ -3808,7 +4492,7 @@ class Engine {
       else if (fr.xAlign === "right" || fr.xAlign === "outside") ox = base + span - contentW;
       else ox = base;
     }
-    return ox;
+    return anchorPositionOnPage(ox, contentW, sp.pageWidth);
   }
 
   /** A full-width `wrap="notBeside"` frame banner at the top of a multi-column
@@ -3882,7 +4566,7 @@ class Engine {
         this.cur.colXs.length > 1 &&
         nextFrame.w > this.colWidth + 1
       ) {
-        for (const id of detachedFootnotes) this.registerFootnote(id, this.cur);
+        for (const id of detachedFootnotes) this.registerFootnote(id, this.cur, this.y);
         const markProps = this.doc.effectiveRunProps(para, props.markRunProps ?? {});
         this.cur.openingColumnReserve = this.measurer.metrics(
           fontOf(markProps, this.doc.styles.defaultRPr.font ?? "Calibri"),
@@ -3909,10 +4593,22 @@ class Engine {
           this.placeBannerFrame(para, fr, props.spacingAfter ?? 0);
           return;
         }
+        // A later paragraph of a frame was laid with the frame's first block.
+        if (prev && this.continuesFrame(prev, para)) return;
         this.flushBannerBand();
         this.clearBannerSlot();
-        this.placeFrameParagraph(para, fr);
+        // Word keeps a frame that rides with the text on the page of the
+        // paragraph it rides with: when a frame of the run of frame
+        // paragraphs here would reach past the body bottom, the run and that
+        // paragraph move to the next page together (probe2-dropcaps-frames
+        // with its text grown by a compare's marks: Word's export moves
+        // "Body paragraph 1" and both frames anchored above it to page 2).
+        if (this.textFrame(para) && !this.textFrame(prev) && !this.pageIsEmptyAtCursor() && this.textFrameRunOverflows(siblings, index)) {
+          this.nextColumn();
+        }
+        this.placeFrameStart(para, fr, siblings, index);
         return;
+
       }
     }
     this.flushBannerBand();
@@ -3938,7 +4634,15 @@ class Engine {
     const leadBreak = leadingBreakOf(para);
     const previousSpacingAfter = this.lastParaSpacingAfter;
     const previousAfterPad = this.lastParaAfterPad;
-    if ((props.pageBreakBefore || leadBreak?.type === "page") && !this.pageIsEmptyAtCursor()) {
+    // A page or column break run ends its page or column even when nothing is
+    // on it yet: Word leaves that page blank. w:pageBreakBefore on a paragraph
+    // already at the top of a page adds no page. enterSection may already
+    // have opened the page for this break (openedForLeadingBreak).
+    const leadPageBreak =
+      leadBreak?.type === "page" &&
+      !props.pageBreakBefore &&
+      !(this.cur.openedForLeadingBreak && this.pageIsEmptyAtCursor());
+    if (leadPageBreak || (props.pageBreakBefore && !this.pageIsEmptyAtCursor())) {
       this.newPage(false);
       // Legacy Word keeps the preceding paragraph's after-spacing in the
       // collapse chain across a leading inline page break. The opener gets
@@ -3948,7 +4652,7 @@ class Engine {
         this.lastParaAfterPad = previousAfterPad;
       }
       breakBeforeForced = true;
-    } else if (leadBreak?.type === "column" && !this.pageIsEmptyAtCursor()) {
+    } else if (leadBreak?.type === "column") {
       this.nextColumn();
       breakBeforeForced = true;
     }
@@ -4045,10 +4749,8 @@ class Engine {
     };
     const retractParaAnchors = (): void => {
       if (lookMark) {
-        if (lookFrame) {
-          this.consumedFrames.delete(lookFrame);
-          lookFrame = null;
-        }
+        for (const f of lookFrames) this.consumedFrames.delete(f);
+        lookFrames = [];
         // Lookahead floats retract with the paragraph; the anchor paragraph
         // emits them normally on the new page/column instead.
         lookMark.page.items.length = Math.min(lookMark.page.items.length, lookMark.items);
@@ -4139,7 +4841,12 @@ class Engine {
     // anchor before its space-before. The offset itself then places the shape
     // alongside the text (IEEE's biography portrait: 12.6pt posOffset plus a
     // 12pt paragraph gap must not count that gap twice).
+    this.anchorPushedUp = false;
     emitParaAnchors(this.y);
+    // Only this paragraph's own paragraph-positioned objects move it: the
+    // lookaheads below draw other paragraphs' objects, and line-relative
+    // objects are placed from line tops before the paragraph is paginated.
+    const ownAnchorsPushedUp = this.anchorPushedUp;
     let broken = breakNow(paraTopEstimate);
 
     // relH="character"/relV="line" shapes: Word places them from the
@@ -4189,7 +4896,7 @@ class Engine {
     // contributes no height — measured: body resumes exactly one heading
     // height below the displaced heading).
     let lookMark: { page: InternalPage; items: number; floats: number; shapes: Shape[] } | null = null;
-    let lookFrame: object | null = null;
+    let lookFrames: object[] = [];
     const linesH = broken.lines.reduce((a, l) => a + l.height, 0);
     // Predict from the COLLAPSED paragraph top (paraTopEstimate carries the
     // raw spacing-before; the real placement subtracts the previous
@@ -4264,7 +4971,11 @@ class Engine {
         broken = breakNow(paraTopEstimate);
       }
     }
-    if (next?.type === "paragraph" && broken.lines.length > 0) {
+    // A paragraph that ends with a page or column break sends the paragraphs
+    // after it to the next page or column. Their anchored boxes go there with
+    // them, so the two lookaheads below must not draw those boxes here.
+    const endsWithBreak = broken.lines[broken.lines.length - 1]?.forcedBreakAfter !== undefined;
+    if (next?.type === "paragraph" && broken.lines.length > 0 && !endsWithBreak) {
       const predictedNextTop = paraBottom;
       // topAndBottom boxes anchor at this paragraph's line bottom EXACTLY
       // (parity2-textboxes), but a SQUARE box anchors at the next paragraph's
@@ -4293,6 +5004,10 @@ class Engine {
           s.vRel === "margin" ? this.sp.marginTop + s.y :
           anchorTop + s.y;
         const d = s.wrap === "square" && "dist" in s && s.dist ? s.dist : { t: 0, b: 0 };
+        // A paragraph-positioned box that would run past the page bottom is
+        // left to its own paragraph, which takes it to the next page (see
+        // keepOnPage in emitAnchors).
+        if (s.vRel === "text" && top + h > this.sp.pageHeight + 0.5) return false;
         return top - d.t <= paraBottom + 0.25 && top + h + d.b >= paraTopEstimate - 0.25;
       });
       if (hits.length > 0) {
@@ -4308,37 +5023,6 @@ class Engine {
         }
         broken = breakNow(paraTopEstimate);
       }
-      // Same reflow for a PAGE/MARGIN-anchored framePr paragraph that follows:
-      // its position is ABSOLUTE (no prediction needed), and Word flows the
-      // preceding content around it (staging-frames p1: a page-anchored box
-      // over the opening heading — the heading wraps beside/below the frame).
-      if (!lookMark && !this.consumedFrames.has(next)) {
-        const nextProps = this.doc.effectiveParaProps(next);
-        if (nextProps.frame && !nextProps.dropCap) {
-          const fr = this.resolveFrame(nextProps.frame);
-          if (
-            fr.w !== undefined &&
-            fr.wrap !== "none" &&
-            (fr.vAnchor === "page" || fr.vAnchor === "margin") &&
-            !(fr.wrap === "notBeside" && this.cur.colXs.length > 1 && fr.w > this.colWidth + 1)
-          ) {
-            const top = fr.vAnchor === "page" ? fr.y : this.sp.marginTop + fr.y;
-            const paraBottom = effTop + linesH;
-            if (top <= paraBottom + 0.25) {
-              lookMark = {
-                page: this.cur,
-                items: this.cur.items.length,
-                floats: (this.floats.get(this.cur) ?? []).length,
-                shapes: [],
-              };
-              this.placeFrameParagraph(next, fr);
-              this.consumedFrames.add(next);
-              lookFrame = next;
-              broken = breakNow(paraTopEstimate);
-            }
-          }
-        }
-      }
     }
 
     // Absolutely positioned wrapping floats anchored FURTHER down the page
@@ -4346,12 +5030,31 @@ class Engine {
     // around a page/margin-anchored float once its anchor paragraph lands on
     // the same page (staging-anchors2: the relH/V=margin box carves Body 3/4
     // into wrapped lines although it is anchored five paragraphs later).
-    if (broken.lines.length > 0 && siblings && index !== undefined) {
+    if (broken.lines.length > 0 && siblings && index !== undefined && !endsWithBreak) {
       const farHits: Shape[] = [];
+      // Page/margin-anchored frames that follow reflow this paragraph the
+      // same way: their position is absolute, and Word flows the content
+      // before them around them (staging-frames p1: a page-anchored box over
+      // the opening heading; word95-check-b frame-notbeside-margin: a
+      // notBeside frame at the margin top, anchored after three body
+      // paragraphs, pushes all three below it).
+      const farFrames: { block: Block; idx: number; fr: ResolvedFrame }[] = [];
       let lastIdx = index;
       for (let idx = index + 1, hops = 0; idx < siblings.length && hops < 40; idx++, hops++) {
         const blk = siblings[idx];
-        if (blk.type !== "paragraph") break;
+        const fr = this.pageFrameAhead(blk, siblings[idx - 1]);
+        if (fr && (fr.vAnchor === "page" ? fr.y : this.sp.marginTop + fr.y) <= paraBottom + 0.25) {
+          farFrames.push({ block: blk, idx, fr });
+        }
+        // A table inside a frame takes no room in the flow; any other ends the scan.
+        if (blk.type !== "paragraph") {
+          if (this.blockFrame(blk)?.w !== undefined) continue;
+          break;
+        }
+        // A page or column break sends this paragraph's boxes, and those of
+        // the paragraphs after it, to a later page. A frame paragraph is out
+        // of the flow: the frame pass below decides about its breaks.
+        if (this.blockFrame(blk)?.w === undefined && (this.doc.effectiveParaProps(blk).pageBreakBefore || hasHardBreak(blk))) break;
         for (const s of this.collectAnchors(blk)) {
           if (!("wrap" in s) || (s.wrap !== "square" && s.wrap !== "topAndBottom")) continue;
           if ("behind" in s && s.behind) continue;
@@ -4367,7 +5070,7 @@ class Engine {
           }
         }
       }
-      if (farHits.length > 0) {
+      if (farHits.length > 0 || farFrames.length > 0) {
         // Pre-emit only when the anchor paragraph itself still lands on this
         // page: estimate the intervening flow height (spacing collapse + line
         // heights, no float narrowing). Snapshot numbering counters (and the
@@ -4375,27 +5078,62 @@ class Engine {
         // measurement only.
         const counterSnapshot = new Map(Array.from(this.counters, ([k, v]) => [k, [...v]]));
         const seenSnapshot = new Set(this.seenNumIds);
+        // A frame takes no room in the flow and goes with the paragraph after
+        // it: it is placed here when that paragraph's first line still fits on
+        // this page (GovDocs 001876: a caption frame whose next paragraph
+        // starts the next page belongs to that page), and never past a page
+        // break (002514). The shapes go by the last one's anchor paragraph.
+        const frameIdx = new Set(farFrames.map((f) => f.idx));
+        const endIdx = Math.max(lastIdx, ...frameIdx);
+        const framesHere = new Set<number>();
+        let pending: number[] = [];
         let simY = paraBottom;
+        let shapeY = Number.POSITIVE_INFINITY;
         let prevAfter = props.spacingAfter ?? 0;
-        for (let idx = index + 1; idx <= lastIdx; idx++) {
+        let pageBroken = broken.lines.some((line) => line.forcedBreakAfter === "page");
+        for (let idx = index + 1; idx < siblings.length && simY <= this.bodyBottom + 0.25; idx++) {
+          if (idx > endIdx && pending.length === 0) break;
           const blk = siblings[idx];
-          if (blk.type !== "paragraph") break;
-          const np = this.doc.effectiveParaProps(blk);
+          const np = blk.type === "paragraph" ? this.doc.effectiveParaProps(blk) : undefined;
+          if (blk.type === "paragraph" && (np?.pageBreakBefore || leadingBreakOf(blk)?.type === "page")) {
+            pageBroken = true;
+            pending = [];
+          }
+          if (frameIdx.has(idx) && !pageBroken) pending.push(idx);
+          if (this.blockFrame(blk)?.w !== undefined) continue; // a frame with a width is out of the flow
+          if (!np || blk.type !== "paragraph") break;
           simY += Math.max(prevAfter, np.spacingBefore ?? 0);
-          if (idx === lastIdx) break; // reached the anchor paragraph's top
+          if (idx === lastIdx) shapeY = simY; // reached the anchor paragraph's top
+          if (idx >= endIdx && pending.length === 0) break;
           const nb = breakParagraph(this.doc, this.measurer, blk, this.colWidth, this.fieldCtx(), undefined, undefined, this.sp.docGridLinePitch, lookaheadOpts);
+          if (pending.length > 0 && simY + openingHeight(nb.lines, np) <= this.bodyBottom + 0.25) {
+            for (const f of pending) framesHere.add(f);
+          }
+          pending = [];
           simY += nb.lines.reduce((a, l) => a + l.height, 0);
+          if (nb.lines.some((line) => line.forcedBreakAfter === "page")) pageBroken = true;
           prevAfter = np.spacingAfter ?? 0;
         }
+        // Frames that end the section go with the flow's end.
+        if (simY <= this.bodyBottom + 0.25) for (const f of pending) framesHere.add(f);
         this.counters = counterSnapshot;
         this.seenNumIds = seenSnapshot;
-        if (simY <= this.bodyBottom + 0.25) {
+        const shapesHere = farHits.length > 0 && shapeY <= this.bodyBottom + 0.25;
+        if (shapesHere || framesHere.size > 0) {
           ensureLookMark();
-          lookMark!.shapes.push(...farHits);
-          this.emitAnchors(farHits, this.cur, this.fieldCtx(), this.colX, paraTopEstimate);
-          for (const s of farHits) {
-            this.consumedAnchors.add(s);
-            this.anchorsAhead.add(s);
+          if (shapesHere) {
+            lookMark!.shapes.push(...farHits);
+            this.emitAnchors(farHits, this.cur, this.fieldCtx(), this.colX, paraTopEstimate);
+            for (const s of farHits) {
+              this.consumedAnchors.add(s);
+              this.anchorsAhead.add(s);
+            }
+          }
+          for (const f of farFrames) {
+            if (!framesHere.has(f.idx)) continue;
+            this.placeFrame(this.frameGroup(f.block, siblings, f.idx), f.fr);
+            this.consumedFrames.add(f.block);
+            lookFrames.push(f.block);
           }
           broken = breakNow(paraTopEstimate);
         }
@@ -4584,15 +5322,22 @@ class Engine {
       lines = broken.lines;
     };
 
-    // keepLines: move the whole paragraph if it would split but fits on a page.
-    if (
+    // An object of this paragraph that would run past the page bottom moves
+    // to the next page with the paragraph, as LibreOffice lays the GovDocs
+    // .doc files (026966's sidebar, 074645's biography box). At a page top
+    // there is nowhere better: the object stays, moved up (keepOnPage).
+    if (ownAnchorsPushedUp && !this.pageIsEmptyAtCursor()) restartOnNextColumn(spacingBefore);
+
+    // keepLines: skip short shared columns until the paragraph fits. At a
+    // fresh page top the empty-cursor guard lets oversized content progress.
+    while (
       !postTablePageBreak &&
       props.keepLines &&
       this.y + totalHeight > this.bodyBottom &&
       totalHeight <= bodyHeight &&
       !this.pageIsEmptyAtCursor()
     ) {
-      if (anchors.length > 0) restartOnNextColumn(spacingBefore);
+      if (anchors.length > 0 || lookFrames.length > 0) restartOnNextColumn(spacingBefore);
       else this.nextColumn();
     }
 
@@ -4690,15 +5435,15 @@ class Engine {
           idx++;
           continue;
         }
-        // Terminator: only its first line (and the orphan-dragged second line
-        // when it has more than one) needs to stay with the chain. A 2- or
+        // A keepLines terminator binds all its lines to the chain. Otherwise,
+        // its first line and orphan-dragged second line must stay. A 2- or
         // 3-line terminator under widow control is UNSPLITTABLE (2+1 strands
         // a widow, 1+2 an orphan) — if its head can't stay, the whole
         // paragraph moves and drags the chain: reserve all of it (NIH
         // p416/417: '537' keepNext + Heading4 + a 3-line URL paragraph — Word
         // moves the whole 79pt block to p417 leaving 90pt unused).
         let need = gap + (nb.lines[0]?.height ?? 18);
-        if (np.widowControl !== false && (nb.lines.length === 2 || nb.lines.length === 3)) {
+        if (np.keepLines || (np.widowControl !== false && (nb.lines.length === 2 || nb.lines.length === 3))) {
           need = gap + nb.lines.reduce((a, l) => a + l.height, 0);
         } else if (nb.lines.length > 1 && np.widowControl !== false) {
           need += nb.lines[1].height;
@@ -4721,8 +5466,12 @@ class Engine {
           keepNextTail = tail;
         } else {
           spacingBefore = borderPadTop; // plain before drops at the page top; the border reserve stays
-          if (anchors.length > 0) restartOnNextColumn(borderPadTop);
-          else this.nextColumn();
+          // Later columns in a shared band can be just as short. Advance
+          // until the chain fits or a fresh page top permits progress.
+          while (this.y + needed > this.bodyBottom && !this.pageIsEmptyAtCursor()) {
+            if (anchors.length > 0 || lookFrames.length > 0) restartOnNextColumn(borderPadTop);
+            else this.nextColumn();
+          }
         }
       }
     }
@@ -4796,7 +5545,7 @@ class Engine {
       this.seenNumIds = seenSnapshot;
       if (need > 0 && this.y + need > this.bodyBottom && need <= bodyHeight) {
         spacingBefore = borderPadTop;
-        if (anchors.length > 0) restartOnNextColumn(borderPadTop);
+        if (anchors.length > 0 || lookFrames.length > 0) restartOnNextColumn(borderPadTop);
         else this.nextColumn();
       }
     }
@@ -4880,7 +5629,7 @@ class Engine {
       const updateBottom = () => {
         bottom =
           simOnCurrentPage && this.balanceBottom !== undefined && simCol + 1 < this.cur.colXs.length
-            ? this.balanceBottom - simBannerUsed
+            ? Math.min(this.balanceBottom, this.cur.bodyBottom - this.footnoteReserve(this.cur, simCol)) - simBannerUsed
             : this.cur.bodyBottom -
               (simOnCurrentPage ? this.footnoteReserve(this.cur, simCol) + simBannerUsed : 0);
       };
@@ -4891,19 +5640,14 @@ class Engine {
       // the plan can declare a paragraph tail fit that emission then breaks
       // WITHOUT widow control (phase23 p57: a 9-line paragraph with four
       // footnote refs split 8/1, stranding "MOJA." as a widow where Word
-      // pulls a second line along, 7/2).
+      // pulls a second line along, 7/2). A simulated note that does not fit
+      // splits like a live one (simCarrying): the column then takes no more
+      // notes.
       let simNotes = 0;
+      let simCarrying = false;
       const simNoted = new Set<number>();
-      const lineNoteHeights = (line: LineBox): number => {
-        let h = 0;
-        for (const span of line.spans) {
-          if (span.noteId === undefined) continue;
-          if (this.placedFootnotes.has(span.noteId) || simNoted.has(span.noteId)) continue;
-          if (!this.doc.footnotes.has(span.noteId)) continue;
-          h += this.measureFootnote(span.noteId).height;
-        }
-        return h;
-      };
+      const lineNotes = (line: LineBox): NotePart[] =>
+        this.newNotes(line.spans.filter((span) => span.noteId === undefined || !simNoted.has(span.noteId)));
       const markLineNotes = (line: LineBox) => {
         for (const span of line.spans) {
           if (span.noteId === undefined || this.placedFootnotes.has(span.noteId)) continue;
@@ -4912,6 +5656,7 @@ class Engine {
       };
       const nextSimColumn = () => {
         simNotes = 0;
+        simCarrying = false;
         simNoted.clear();
         if (simCol + 1 < this.cur.colXs.length) {
           simCol++;
@@ -4933,7 +5678,9 @@ class Engine {
       // next segment starts a fresh page by construction.
       let onPartialPage = !this.pageIsEmptyAtCursor();
       for (let li = 0; li < lines.length; li++) {
-        simY += lines[li].floatYOffset ?? 0;
+        // A line that starts a new column leaves its float's push behind,
+        // as the emit loop below does.
+        if (!(breaks.has(li) && li === segStart)) simY += lines[li].floatYOffset ?? 0;
         if (simOnCurrentPage) {
           const targetY = this.bannerLineY(simY, lines[li].fitHeight, simCol);
           if (targetY > simY + 0.01) {
@@ -4945,19 +5692,25 @@ class Engine {
         const simBalancing =
           simOnCurrentPage && this.balanceBottom !== undefined && simCol + 1 < this.cur.colXs.length;
         // Mirror emitLine's test: the line must clear the notes ALREADY
-        // claimed by earlier simulated lines (simNotes) plus its own
-        // (noteAdd), with the separator once the page gains its first note.
-        const noteAdd = lineNoteHeights(lines[li]);
+        // claimed by earlier simulated lines (simNotes) plus the first piece
+        // of its own, with the separator once the page gains its first note.
+        const notesHere = lineNotes(lines[li]);
         const baseNotes = simOnCurrentPage ? (this.cur.footnoteH[simCol] ?? 0) : 0;
-        const simSep =
-          simNotes + noteAdd > 0 && baseNotes === 0 ? this.noteSeparatorReserve(this.cur) : 0;
+        let noteBottom = Number.POSITIVE_INFINITY;
+        if (notesHere.length > 0) {
+          const carrying = simCarrying || (simOnCurrentPage && this.noteCarry.length > 0);
+          noteBottom = this.noteLineLimit(this.cur, baseNotes + simNotes, notesHere, carrying) - simBannerUsed;
+        } else if (simNotes > 0) {
+          const reserve = this.noteSeparatorReserve(this.cur) + baseNotes + simNotes;
+          noteBottom = this.cur.bodyBottom - Math.min(reserve, this.noteAreaCap(this.cur)) - simBannerUsed;
+        }
         const demand =
           pageBreakOnlyDemand ?? lines[li].fitHeight + (li === lines.length - 1 ? keepNextTail : 0);
         const overflowsHere =
           !postTablePageBreak &&
           (simBalancing
             ? simY > bottom + 0.01
-            : simY + demand > bottom - simNotes - noteAdd - simSep + paragraphOverhang + 0.01);
+            : simY + demand > Math.min(bottom, noteBottom) + paragraphOverhang + 0.01);
         // The paragraph's VERY FIRST line does not fit on the current partial
         // page: the whole paragraph moves to the next column/page. This is a
         // PHYSICAL fit, independent of widowControl — the emit loop moves line 0
@@ -5008,8 +5761,20 @@ class Engine {
           li = breakAt - 1;
           continue;
         }
+        if (notesHere.length > 0) {
+          const full = notesHere.reduce((h, note) => h + note.height, 0);
+          const room =
+            Math.min(this.noteAreaCap(this.cur), this.cur.bodyBottom - (simY + lines[li].fitHeight)) -
+            this.noteSeparatorReserve(this.cur) -
+            baseNotes;
+          if (simNotes + full > room + 0.01) {
+            simNotes = Math.max(simNotes, room);
+            simCarrying = true;
+          } else {
+            simNotes += full;
+          }
+        }
         simY += lines[li].height;
-        simNotes += noteAdd;
         markLineNotes(lines[li]);
       }
       return breaks;
@@ -5017,7 +5782,9 @@ class Engine {
     let breaks = planBreaks();
     // A paragraph pushed entirely to the next column/page takes its floats
     // along: retract, move, re-emit, and re-plan against the new geometry.
-    if (anchors.length > 0 && breaks.has(0) && !this.pageIsEmptyAtCursor()) {
+    // A shared band's next column can also be too short (govdocs 000131's
+    // survey boxes); keep moving the anchors with their paragraph.
+    while ((anchors.length > 0 || lookFrames.length > 0) && breaks.has(0) && !this.pageIsEmptyAtCursor()) {
       restartOnNextColumn(0);
       breaks = planBreaks();
     }
@@ -5098,16 +5865,25 @@ class Engine {
         !postTablePageBreak &&
         (balancing
           ? (balBottomBased ? this.y + line.fitHeight : this.y) > this.bodyBottom + 0.01
-          : this.y + (pageBreakOnlyDemand ?? line.fitHeight) >
+          : this.y + floatOffset + (pageBreakOnlyDemand ?? line.fitHeight) >
             this.bodyBottom - pendingNotes +
               (this.customNoteBannerFit ? CUSTOM_NOTE_BANNER_OVERHANG : 0) +
               0.01) &&
         !this.pageIsEmptyAtCursor();
-      if ((planned || overflow) && li > fragStartLine) {
+      // A line pushed below a float that leaves too little room goes to the
+      // next column whole (it used to be placed past the page bottom). The
+      // float's push belongs to the page the line leaves: carried along, it
+      // opened a blank band at the top of the next page (GovDocs 071877,
+      // doc97-check-c bug 7; govdocs 000759: a moved heading kept the
+      // offset of a full-page figure and opened its new page 600px down).
+      const movesOn = (planned || overflow) && li > fragStartLine;
+      const movesWhole = !movesOn && ((planned && li === 0) || (breaks.has(0) && li === 0 && !this.pageIsEmptyAtCursor()));
+      if (movesOn || movesWhole || overflow) floatOffset = 0;
+      if (movesOn) {
         closeFragment(li, false);
         this.nextColumn();
         startFragment(li);
-      } else if ((planned && li === 0) || (breaks.has(0) && li === 0 && !this.pageIsEmptyAtCursor())) {
+      } else if (movesWhole) {
         this.nextColumn();
         // A paragraph moved whole to a page top drops its spacing-before
         // but KEEPS the border reserve - the rule + gap still paint above
@@ -5190,6 +5966,9 @@ class Engine {
             if (!this.bookmarkPages.has(bm)) {
               this.bookmarkPages.set(bm, formatNumber(pg.displayNumber, PAGE_FMT[pg.sp.pageNumberFormat ?? "decimal"] ?? "decimal"));
               this.bookmarkPageIndices.set(bm, pg.physIndex - 1);
+            }
+            if (!this.bookmarksSeen.has(bm)) {
+              this.bookmarksSeen.add(bm);
               targets.push(bm);
             }
           }
@@ -5418,21 +6197,33 @@ class Engine {
       // Frame-laid lines (table cells) register at PAINT time instead: the
       // partition that ends up on the next page after a row split must bind
       // its notes there, not to the page current during cell layout.
-      if (span.noteId !== undefined && page.physIndex !== -1) this.registerFootnote(span.noteId, page);
+      if (span.noteId !== undefined && page.physIndex !== -1) this.registerFootnote(span.noteId, page, topY + line.fitHeight);
     }
     this.emitRunBorders(line, page, originX, topY, baseline);
-    for (const span of line.spans) {
+    const strikes: StrikeRun[] = [];
+    for (const [spanIndex, span] of line.spans.entries()) {
       if (span.math) {
         const bx = originX + span.x;
         for (const piece of span.math.pieces) {
           const m = this.measurer.metrics(piece.font);
+          const width = this.measurer.width(piece.text, piece.font);
+          // A redline's marks on an equation's runs: the color and underline
+          // as text properties, the strike as a rule like a run's.
+          const props: RunProps = {};
+          if (piece.color) props.color = `#${piece.color}`;
+          if (piece.underline) props.underline = piece.underline;
+          if (piece.strike && piece.text.trim()) {
+            const size = piece.font.size;
+            const thick = Math.max(0.75, size * 0.045);
+            page.items.push({ kind: "rect", x: bx + piece.x, y: baseline - piece.dy - size * 0.216 - thick / 2, width, height: thick, fill: props.color ?? "#000000" });
+          }
           page.items.push({
             kind: "text",
             x: bx + piece.x,
             baseline: baseline - piece.dy,
-            width: this.measurer.width(piece.text, piece.font),
+            width,
             text: piece.text,
-            props: {},
+            props,
             font: piece.font,
             lineTop: topY,
             lineHeight: line.height,
@@ -5474,6 +6265,7 @@ class Engine {
           model3D: span.image.model3D,
           webVideo: span.image.webVideo,
           embeddedObject: span.image.embeddedObject,
+          ...(span.changes ? { changes: span.changes, changeColor: span.props.color } : {}),
         });
         continue;
       }
@@ -5489,12 +6281,14 @@ class Engine {
           }
           if (tb.stroke) {
             const b = { style: "single" as const, width: tb.stroke.weight, color: tb.stroke.color, space: 0 };
-            page.items.push({ kind: "edge", x1: bx, y1: by, x2: bx + w, y2: by, border: b });
-            page.items.push({ kind: "edge", x1: bx, y1: by + h, x2: bx + w, y2: by + h, border: b });
-            page.items.push({ kind: "edge", x1: bx, y1: by, x2: bx, y2: by + h, border: b });
-            page.items.push({ kind: "edge", x1: bx + w, y1: by, x2: bx + w, y2: by + h, border: b });
+            page.items.push(...joinBoxBorders([
+              { kind: "edge", x1: bx, y1: by, x2: bx + w, y2: by, border: b },
+              { kind: "edge", x1: bx, y1: by + h, x2: bx + w, y2: by + h, border: b },
+              { kind: "edge", x1: bx, y1: by, x2: bx, y2: by + h, border: b },
+              { kind: "edge", x1: bx + w, y1: by, x2: bx + w, y2: by + h, border: b },
+            ]));
           }
-          const ins = tb.insets ?? { l: 9.6, t: 4.8, r: 9.6, b: 4.8 };
+          const ins = tb.insets ?? TEXTBOX_INSETS;
           // Horizontally the shape stroke STRADDLES the shape edge (half in, half
           // out), so only HALF the border eats into the text on each side — the
           // usable WIDTH shrinks by bw (not 2*bw) and the left origin sits at
@@ -5563,6 +6357,7 @@ class Engine {
             crop: img.crop,
             rotation: img.rotation,
             border: img.border,
+            ...(span.changes ? { changes: span.changes, changeColor: span.props.color } : {}),
           });
         }
         for (const l of span.drawing.lines) {
@@ -5734,20 +6529,22 @@ class Engine {
       // Word draws strikethrough centered 0.216em above the baseline with a
       // ~0.75pt rule (measured from the benchmark reference); CSS
       // line-through sits noticeably higher, so we paint our own.
-      if ((span.props.strike || span.props.doubleStrike) && span.text && span.text.trim()) {
+      // Across spaces and run boundaries too: Word rules a struck span with
+      // one line while the rule stays the same (its export joins "deleted
+      // bold part then", 12pt regular and bold, and rules 18pt words on
+      // their own, higher and thicker). The rules are pushed after the loop.
+      if ((span.props.strike || span.props.doubleStrike) && span.text && !span.hanging) {
         const size = span.font.size;
-        const thick = Math.max(0.75, size * 0.045);
+        const x = originX + span.x;
         const yMid = b - size * 0.216;
-        const offs = span.props.doubleStrike ? [-size * 0.06, size * 0.06] : [0];
-        for (const o of offs) {
-          page.items.push({
-            kind: "rect",
-            x: originX + span.x,
-            y: yMid + o - thick / 2,
-            width: span.width,
-            height: thick,
-            fill: span.props.color && span.props.color !== "auto" ? span.props.color : "#000000",
-          });
+        const double = span.props.doubleStrike === true;
+        const fill = span.props.color && span.props.color !== "auto" ? span.props.color : "#000000";
+        const last = strikes[strikes.length - 1];
+        if (last && last.index === spanIndex - 1 && Math.abs(last.x1 - x) < 1 && last.yMid === yMid && last.size === size && last.double === double && last.fill === fill) {
+          last.index = spanIndex;
+          last.x1 = x + span.width;
+        } else {
+          strikes.push({ index: spanIndex, x0: x, x1: x + span.width, yMid, size, double, fill });
         }
       }
 
@@ -5787,8 +6584,10 @@ class Engine {
         pageRef: span.pageRef,
         href: span.href,
         src: span.src,
+        changed: span.src?.run.changes?.length ? true : undefined,
         rtl: span.rtl,
         caretClampX: span.caretClampX === undefined ? undefined : originX + span.caretClampX,
+        hanging: span.hanging,
       });
       if (span.ruby && span.ruby.rtText) {
         const rt = span.ruby;
@@ -5837,6 +6636,12 @@ class Engine {
           glyphTop: rtBaseline - rtm.ascent,
           glyphBoxH: rtm.ascent + rtm.descent,
         });
+      }
+    }
+    for (const s of strikes) {
+      const thick = Math.max(0.75, s.size * 0.045);
+      for (const o of s.double ? [-s.size * 0.06, s.size * 0.06] : [0]) {
+        page.items.push({ kind: "rect", x: s.x0, y: s.yMid + o - thick / 2, width: s.x1 - s.x0, height: thick, fill: s.fill });
       }
     }
   }
@@ -5891,15 +6696,16 @@ class Engine {
     }
     const b = props.borders;
     if (!b) return;
+    const edges: [LineEdgeItem?, LineEdgeItem?, LineEdgeItem?, LineEdgeItem?] = [];
     if (b.top && b.top.style !== "none" && isFirstFrag) {
       const y = top - b.top.space - this.borderPaintWidth(b.top) + b.top.width / 2;
       const xPad = this.paragraphBorderOverhang(b.top);
-      page.items.push({ kind: "edge", x1: left - xPad, y1: y, x2: right + xPad, y2: y, border: b.top });
+      edges[0] = { kind: "edge", x1: left - xPad, y1: y, x2: right + xPad, y2: y, border: b.top };
     }
     if (b.bottom && b.bottom.style !== "none" && isLastFrag) {
       const y = bottom + b.bottom.space + b.bottom.width / 2;
       const xPad = this.paragraphBorderOverhang(b.bottom);
-      page.items.push({ kind: "edge", x1: left - xPad, y1: y, x2: right + xPad, y2: y, border: b.bottom });
+      edges[1] = { kind: "edge", x1: left - xPad, y1: y, x2: right + xPad, y2: y, border: b.bottom };
     }
     // w:between: when a merged run DECLARES a between border, that rule draws
     // at each interior boundary in place of the suppressed top/bottom pair. It
@@ -5914,12 +6720,13 @@ class Engine {
     }
     if (b.left && b.left.style !== "none") {
       const x = left - b.left.space - this.borderPaintWidth(b.left) + b.left.width / 2;
-      page.items.push({ kind: "edge", x1: x, y1: top, x2: x, y2: bottom, border: b.left });
+      edges[2] = { kind: "edge", x1: x, y1: top, x2: x, y2: bottom, border: b.left };
     }
     if (b.right && b.right.style !== "none") {
       const x = right + b.right.space + b.right.width / 2;
-      page.items.push({ kind: "edge", x1: x, y1: top, x2: x, y2: bottom, border: b.right });
+      edges[3] = { kind: "edge", x1: x, y1: top, x2: x, y2: bottom, border: b.right };
     }
+    page.items.push(...joinBoxBorders(edges));
   }
 
   // ---------- frames (headers, footers, table cells) ----------
@@ -5973,7 +6780,6 @@ class Engine {
       bodyTop: 0,
       bandTop: 0,
       softTop: false,
-      openSp: this.sp,
       bodyBottom: Number.POSITIVE_INFINITY,
       colXs: [0],
       colWidths: [width],
@@ -6348,6 +7154,34 @@ class Engine {
     // avoidance: staging-anchors2's locked, no-overlap z=30 box slides right
     // past the z=10/z=20 boxes instead of sitting on top of them).
     const placedRects: { x0: number; x1: number; y0: number; y1: number }[] = [];
+    // Printed markup: a changed shape's box framed in its author's color, a
+    // rule across its middle when it is deleted or moved away.
+    const revisionFrame = (shape: Shape, x: number, y: number, width: number, height: number, rotate?: { deg: number; ox: number; oy: number }): void => {
+      if (!shape.revision) return;
+      const d = `M0 0 H${width} V${height} H0 Z${shape.revision.struck ? ` M0 ${height / 2} H${width}` : ""}`;
+      page.items.push({ kind: "path", x, y, width, height, d, viewW: width, viewH: height, stroke: { color: shape.revision.color, width: 1.5 }, ...(rotate ? { rotate } : {}), front: true, z: shape.z });
+    };
+    // Work in page coordinates before emitting paint, hit targets and wrap
+    // bounds. Measurement-only frames have no page origin yet.
+    const keepOnPage = (shape: Shape, x: number, y: number, width: number, height: number): { x: number; y: number } => {
+      if (page.physIndex === -1 && !frameOrigin) return { x, y };
+      if (shape.type !== "line") {
+        const background = shape.behind && (
+          (x <= 0 && x + width >= sp.pageWidth) ||
+          (y <= 0 && y + height >= sp.pageHeight)
+        );
+        const watermark = (shape.type === "textbox" && shape.behind && shape.wordArt) ||
+          (shape.type === "image" && (shape.washout || (shape.behind && shape.hAlign === "center" && shape.vAlign === "center")));
+        if (background || watermark) return { x, y };
+      }
+      const nextY = anchorPositionOnPage(y, height, sp.pageHeight);
+      // Preserve paragraph pagination for body anchors that pass the bottom
+      // edge, including those whose small bleed keeps their authored offset.
+      if (page.physIndex !== -1 && (shape.vRel === "text" || shape.vRel === "line") && y + height > sp.pageHeight + 0.5) {
+        this.anchorPushedUp = true;
+      }
+      return { x: anchorPositionOnPage(x, width, sp.pageWidth), y: nextY };
+    };
 
     for (const shape of shapes) {
       if (shape.type === "image") {
@@ -6373,6 +7207,7 @@ class Engine {
           else if (shape.vAlign === "bottom") y = oy + baseH - shape.height;
           else y = oy;
         }
+        ({ x, y } = keepOnPage(shape, x, y, shape.width, shape.height));
         page.items.push({
           kind: "image",
           x: x - fx,
@@ -6391,6 +7226,7 @@ class Engine {
           webVideo: shape.webVideo,
           embeddedObject: shape.embeddedObject,
         });
+        revisionFrame(shape, x - fx, y - fy, shape.width, shape.height, shape.rotation ? { deg: shape.rotation, ox: shape.width / 2, oy: shape.height / 2 } : undefined);
         // Frames (physIndex -1, e.g. table cells) register floats too so the
         // frame's own text wraps; layoutFrame clears the entry when done.
         if (shape.wrap !== "none") {
@@ -6417,6 +7253,7 @@ class Engine {
         if (shape.vAlign === "center") oy = originY(shape.vRel) + (baseH - shape.height) / 2;
         else if (shape.vAlign === "bottom") oy = originY(shape.vRel) + baseH - shape.height;
         else if (shape.vAlign === "top") oy = originY(shape.vRel);
+        ({ x: ox, y: oy } = keepOnPage(shape, ox, oy, shape.width, shape.height));
         const centerX = ox - fx + shape.width / 2;
         const centerY = oy - fy + shape.height / 2;
         const rotate = shape.rotation
@@ -6461,14 +7298,19 @@ class Engine {
         for (const ts of shape.texts ?? []) {
           this.emitDrawingText(ts, ox - fx, oy - fy, page, fields, !shape.behind, rotate, shape.z);
         }
-        // FRAME stories only: a wrapped art shape excludes its band like a
-        // text box does. probe-headeranchor2 (Word-exported twice, byte
-        // identical): a wrapTopAndBottom bar in a header puts the body top
-        // exactly at the bar's bottom (+distB) at both 40pt and 72pt extents,
-        // and hftemplates p3/p4 lay the header's own line below their
-        // page-positioned bars. Body flow ignores art wrap, as before - no
-        // body-flow fixture measures a wrapped art shape.
-        if (page.physIndex === -1 && shape.wrap && shape.wrap !== "none") {
+        revisionFrame(shape, ox - fx, oy - fy, shape.width, shape.height, rotate?.(ox - fx, oy - fy));
+        // A wrapped art shape excludes its band like a text box does.
+        // probe-headeranchor2 (Word-exported twice, byte identical): a
+        // wrapTopAndBottom bar in a header puts the body top exactly at the
+        // bar's bottom (+distB) at both 40pt and 72pt extents, and
+        // hftemplates p3/p4 lay the header's own line below their
+        // page-positioned bars. The body flow does the same: break-table's
+        // br_smallTB_br (GovDocs, doc97-check-d) anchors a top-and-bottom
+        // rectangle 12pt above an empty paragraph, and the text after it
+        // was drawn over the rectangle; a Word 97 figure group (picture plus
+        // caption box, wrapTopAndBottom) keeps the text below it, as
+        // LibreOffice prints govdocs 071539.
+        if (shape.wrap && shape.wrap !== "none") {
           const d = shape.dist ?? { t: 0, b: 0, l: 0, r: 0 };
           const list = this.floats.get(page) ?? [];
           list.push({
@@ -6483,8 +7325,13 @@ class Engine {
         continue;
       }
       if (shape.type === "line") {
-        const ox = originX(shape.hRel);
-        const oy = originY(shape.vRel);
+        let ox = originX(shape.hRel);
+        let oy = originY(shape.vRel);
+        const left = Math.min(shape.x1, shape.x2);
+        const top = Math.min(shape.y1, shape.y2);
+        const position = keepOnPage(shape, ox + left, oy + top, Math.abs(shape.x2 - shape.x1), Math.abs(shape.y2 - shape.y1));
+        ox = position.x - left;
+        oy = position.y - top;
         const x1 = ox + shape.x1 - fx;
         const y1 = oy + shape.y1 - fy;
         const x2 = ox + shape.x2 - fx;
@@ -6515,6 +7362,7 @@ class Engine {
             z: shape.z,
           });
         }
+        revisionFrame(shape, Math.min(x1, x2), Math.min(y1, y2), Math.abs(x2 - x1), Math.abs(y2 - y1));
       } else {
         // Word's built-in header/footer designs size and place their shapes
         // with percent-of-page/margin geometry plus alignment keywords, and
@@ -6557,6 +7405,7 @@ class Engine {
             noFit: shape.noFit,
             src: shape.src,
           });
+          revisionFrame(shape, ox - fx, oy - fy, w, h);
           continue;
         }
 
@@ -6565,8 +7414,8 @@ class Engine {
         // a:spAutoFit — grow the box height to exactly fit the laid text plus
         // the top/bottom insets (the stored cy is only Word's cached value and
         // drifts from our text metrics; Word recomputes it to the content).
-        if (shape.autofitHeight) {
-          const aIns = shape.insets ?? { l: 9.6, t: 4.8, r: 9.6, b: 4.8 };
+        if (shape.autofitHeight && !shape.vert) {
+          const aIns = shape.insets ?? TEXTBOX_INSETS;
           const countersSnapshot = new Map(Array.from(this.counters, ([k, v]) => [k, [...v]]));
           const seenSnapshot = new Set(this.seenNumIds);
           const measured = this.layoutFrame(shape.blocks, Math.max(width - aIns.l - aIns.r, 1), fields);
@@ -6595,6 +7444,7 @@ class Engine {
             if (!moved) break;
           }
         }
+        ({ x: ox, y: oy } = keepOnPage(shape, ox, oy, width, height));
         placedRects.push({ x0: ox, x1: ox + width, y0: oy, y1: oy + height });
 
         // Rotate the whole box (fill + border + text) about its center.
@@ -6603,6 +7453,7 @@ class Engine {
         const rotate = shape.rotation
           ? (itemX: number, itemY: number) => ({ deg: shape.rotation!, ox: cxc - itemX, oy: cyc - itemY })
           : undefined;
+        revisionFrame(shape, ox - fx, oy - fy, width, height, rotate?.(ox - fx, oy - fy));
         const behind = shape.behind;
         // Word layers anchored shapes ABOVE the body text unless behindDoc
         // (staging-anchors2: the wrapNone z-stack covers the paragraph text
@@ -6652,42 +7503,63 @@ class Engine {
           const b = { style: "single" as const, width: shape.stroke.weight, color: shape.stroke.color, space: 0 };
           const x0 = ox - fx;
           const y0 = oy - fy;
-          const edge = (x1: number, y1: number, x2: number, y2: number) =>
-            page.items.push({
-              kind: "edge",
-              x1,
-              y1,
-              x2,
-              y2,
-              border: b,
-              ...(rotate ? { rotate: rotate(Math.min(x1, x2), Math.min(y1, y2)) } : {}),
-              ...(behind ? { behind: true } : {}),
-              ...(front ? { front: true } : {}),
-              z: shape.z,
-            });
-          edge(x0, y0, x0 + width, y0);
-          edge(x0, y0 + height, x0 + width, y0 + height);
-          edge(x0, y0, x0, y0 + height);
-          edge(x0 + width, y0, x0 + width, y0 + height);
+          const edge = (x1: number, y1: number, x2: number, y2: number): LineEdgeItem => ({
+            kind: "edge",
+            x1,
+            y1,
+            x2,
+            y2,
+            border: b,
+            ...(rotate ? { rotate: rotate(Math.min(x1, x2), Math.min(y1, y2)) } : {}),
+            ...(behind ? { behind: true } : {}),
+            ...(front ? { front: true } : {}),
+            z: shape.z,
+          });
+          page.items.push(...joinBoxBorders([
+            edge(x0, y0, x0 + width, y0),
+            edge(x0, y0 + height, x0 + width, y0 + height),
+            edge(x0, y0, x0, y0 + height),
+            edge(x0 + width, y0, x0 + width, y0 + height),
+          ]));
         }
         // Text insets (bodyPr lIns/tIns/rIns/bIns), default 0.1in/0.05in.
-        const ins = shape.insets ?? { l: 9.6, t: 4.8, r: 9.6, b: 4.8 };
-        // Linked text-box chain: a continuation box (chainSeq>0) renders its
-        // chain's story starting where the previous box overflowed; the content
-        // box records that overflow point so the next box picks it up. Both
-        // boxes share a width, so one layout serves the whole chain.
-        const chain =
-          shape.chainId !== undefined ? this.textboxChains.get(shape.chainId) : undefined;
-        const isContinuation = shape.chainSeq !== undefined && shape.chainSeq > 0;
-        const storyBlocks = isContinuation && chain ? chain.blocks : shape.blocks;
-        // Content above skipTopY (frame-local) was shown by earlier boxes.
-        const skipTopY = isContinuation && chain ? chain.consumedY : 0;
+        const ins = shape.insets ?? TEXTBOX_INSETS;
+        // Vertical captions (GovDocs 045416 / m21) use the inset-adjusted
+        // HEIGHT as their line length. Keep the insets on the box axes:
+        // t/b shorten lines, l/r bound the rotated frame's cross axis.
+        // Keep the authored extent for vertical autofit boxes.
+        // Linked text-box chain: every box lays out the chain's whole story at
+        // its own width and shows the part the boxes before it in the chain
+        // leave over (their text heights come from the prescan), so the order
+        // the anchors are laid out in does not matter: GovDocs 032370 anchors
+        // one chain's boxes as seq 0, 2, 1 and another's as 1, 0. The prescan
+        // walks the body only; a chain in a header or footer is recorded here
+        // as its boxes are laid out.
+        // Vertical linked boxes use only their own story; chaining remains
+        // on the horizontal path until rotated overflow is supported.
+        const chainId = shape.vert ? undefined : shape.chainId;
+        let chain = chainId !== undefined ? this.textboxChains.get(chainId) : undefined;
+        if (chainId !== undefined && !chain) {
+          chain = { capacities: new Map() };
+          this.textboxChains.set(chainId, chain);
+        }
+        if (chain && !shape.chainSeq && !chain.blocks) chain.blocks = shape.blocks;
+        if (chain && !chain.capacities.has(shape.chainSeq ?? 0)) chain.capacities.set(shape.chainSeq ?? 0, height - ins.t - ins.b);
+        const isContinuation = chainId !== undefined && shape.chainSeq !== undefined && shape.chainSeq > 0;
+        const storyBlocks = isContinuation ? (chain?.blocks ?? shape.blocks) : shape.blocks;
         // A chained box clips at its bottom (overflow flows to the next box)
         // even without noAutofit.
-        const chained = shape.chainId !== undefined;
-        const capacity = height - ins.t - ins.b;
-        const innerWidth = Math.max(width - ins.l - ins.r, 1);
+        const chained = chainId !== undefined;
+        const capacity = shape.vert ? width - ins.l - ins.r : height - ins.t - ins.b;
+        const innerWidth = Math.max(shape.vert ? height - ins.t - ins.b : width - ins.l - ins.r, 1);
         const inner = this.layoutFrame(storyBlocks, innerWidth, fields, { x: ox + ins.l, y: oy + ins.t });
+        // Content above skipTopY (frame-local) was shown by earlier boxes in
+        // the chain; Infinity: the story ended before this box.
+        let skipTopY = 0;
+        for (let seq = 0; chained && seq < (shape.chainSeq ?? 0) && skipTopY !== Infinity; seq++) {
+          const before = chain?.capacities.get(seq);
+          if (before !== undefined) skipTopY = chainBoxEnd(inner.items, skipTopY, before);
+        }
         // a:prstTxWarp — the shape's text is bent onto a preset envelope filling
         // the box, not flowed as ordinary lines. Reuse the frame's resolved font
         // and color (theme/style resolution already applied), then hand the box
@@ -6739,18 +7611,33 @@ class Engine {
           }
           continue;
         }
+        let innerLeft = ox + ins.l;
         let innerTop = oy + ins.t;
-        if (shape.textAnchor === "middle") innerTop = oy + (height - inner.height) / 2;
-        else if (shape.textAnchor === "bottom") innerTop = oy + height - ins.b - inner.height;
-        // Record the overflow point for the next box in the chain (seq-0 box).
-        if (shape.chainId !== undefined && !isContinuation) {
-          let cut = Infinity;
-          for (const it of inner.items) {
-            if (it.kind !== "text") continue;
-            if (it.lineTop + it.lineHeight > capacity + 0.5) cut = Math.min(cut, it.lineTop);
-          }
-          this.textboxChains.set(shape.chainId, { blocks: storyBlocks, consumedY: cut });
+        let clipTop = oy;
+        let clipBottom = oy + height;
+        let textRotate = rotate;
+        if (shape.vert) {
+          // Like btLr/tbRl table cells, rotate the horizontal frame. Express
+          // its origin about the box center so a:xfrm rot adds to the text
+          // angle and still rotates the fill, outline and text together.
+          const direction = shape.vert === "vert" ? 1 : -1;
+          const cx = ox + width / 2;
+          const cy = oy + height / 2;
+          const insetCx = ox + ins.l + capacity / 2;
+          const insetCy = oy + ins.t + innerWidth / 2;
+          innerLeft = cx + direction * (insetCy - cy) - innerWidth / 2;
+          innerTop = cy - direction * (insetCx - cx) - capacity / 2;
+          clipTop = innerTop;
+          clipBottom = innerTop + capacity;
+          if (shape.textAnchor === "middle") innerTop += (capacity - inner.height) / 2;
+          else if (shape.textAnchor === "bottom") innerTop += capacity - inner.height;
+          textRotate = (itemX, itemY) => ({ deg: direction * 90 + (shape.rotation ?? 0), ox: cxc - itemX, oy: cyc - itemY });
+        } else {
+          if (shape.textAnchor === "middle") innerTop = oy + (height - inner.height) / 2;
+          else if (shape.textAnchor === "bottom") innerTop = oy + height - ins.b - inner.height;
         }
+        // Lines from chainEnd on flow into the next box in the chain.
+        const chainEnd = chained ? chainBoxEnd(inner.items, skipTopY, capacity) : Infinity;
         // Every text box keeps a full-box hit target, including Word's
         // transparent/borderless VML text boxes. It is emitted before the
         // story text so glyph clicks can enter text editing while blank parts
@@ -6782,9 +7669,18 @@ class Engine {
         // A noAutofit line past the box bottom is not painted, but the story
         // is still editable, so it keeps its geometry in page.hiddenText —
         // otherwise a caret pushed onto that line (Enter on the last line that
-        // fits) has no binding to sit on and vanishes.
-        for (const it of inner.items) {
+        // fits) has no binding to sit on and vanishes. Word hides such a line
+        // whole (probe-shapefit's B3 box shows two lines and no part of the
+        // third), except the box's first line: in a box shorter than one line
+        // it is painted clipped to the box (TextItem.clip), so a one-line
+        // label (the SF-424 form in GovDocs 042652) is not an empty box.
+        let firstLineTop = Infinity;
+        for (const it of inner.items) if (it.kind === "text") firstLineTop = Math.min(firstLineTop, it.lineTop);
+        // A continuation box whose story ended in an earlier box stays empty.
+        const storyItems = skipTopY === Infinity ? [] : inner.items;
+        for (const it of storyItems) {
           let clipped = false;
+          let partial = false;
           if (it.kind === "text") {
             if (shape.wordArtOpacity !== undefined) it.opacity = shape.wordArtOpacity;
             if (independentStory && shape.srcDrawing) it.textboxStory = shape.srcDrawing;
@@ -6792,18 +7688,28 @@ class Engine {
             // content-bottom] window (overflow flows to the next box, which
             // paints them and owns their caret); a plain noAutofit box clips
             // at the box bottom edge with nowhere else for the line to go.
-            if (chained && it.lineTop - skipTopY + it.lineHeight > capacity + 0.5) { clippedLines++; continue; }
-            if (!chained && shape.clipText && innerTop - oy + it.lineTop + it.lineHeight > height + 0.5) { clippedLines++; clipped = true; }
+            if (chained && it.lineTop >= chainEnd - 0.5) { clippedLines++; continue; }
+            if (chained && it.lineTop >= skipTopY - 0.5 && it.lineTop - skipTopY + it.lineHeight > capacity + 0.5) { clippedLines++; partial = true; }
+            if (!chained && shape.clipText && innerTop + it.lineTop + it.lineHeight > clipBottom + 0.5) {
+              clippedLines++;
+              if (it.lineTop <= firstLineTop + 0.5 && innerTop + it.lineTop < clipBottom - 0.5) partial = true;
+              else clipped = true;
+            }
             // Content above skipTopY was PAINTED by an earlier box in the
             // chain, so skipping it here hides nothing.
             if (isContinuation && it.lineTop < skipTopY - 0.5) continue;
           }
-          offsetItem(it, ox + ins.l - fx, innerTop - skipTopY - fy);
-          if (rotate && (it.kind === "text" || it.kind === "rect")) {
+          offsetItem(it, innerLeft - fx, innerTop - skipTopY - fy);
+          if (partial && it.kind === "text") {
+            const top = clipTop - fy;
+            const bottom = clipBottom - fy;
+            it.clip = it.clip ? { top: Math.max(it.clip.top, top), bottom: Math.min(it.clip.bottom, bottom) } : { top, bottom };
+          }
+          if (textRotate && (it.kind === "text" || it.kind === "rect")) {
             const iy = it.kind === "text" ? (it.glyphTop ?? it.lineTop) : it.y;
-            it.rotate = rotate(it.x, iy);
-          } else if (rotate && it.kind === "edge") {
-            it.rotate = rotate(Math.min(it.x1, it.x2), Math.min(it.y1, it.y2));
+            it.rotate = textRotate(it.x, iy);
+          } else if (textRotate && it.kind === "edge") {
+            it.rotate = textRotate(Math.min(it.x1, it.x2), Math.min(it.y1, it.y2));
           }
           if (behind && (it.kind === "text" || it.kind === "rect" || it.kind === "edge" || it.kind === "image" || it.kind === "path" || it.kind === "drawingHit")) it.behind = true;
           if (front && (it.kind === "text" || it.kind === "rect" || it.kind === "edge")) it.front = true;
@@ -6873,12 +7779,14 @@ class Engine {
     }
     if (ts.stroke) {
       const b = { style: "single" as const, width: ts.stroke.weight, color: ts.stroke.color, space: 0 };
-      const edge = (x1: number, y1: number, x2: number, y2: number) =>
-        page.items.push({ kind: "edge", x1, y1, x2, y2, border: b, ...(rotate ? { rotate: rotate(Math.min(x1, x2), Math.min(y1, y2)) } : {}), ...(front ? { front: true } : {}), z });
-      edge(tx, ty, tx + ts.width, ty);
-      edge(tx, ty + ts.height, tx + ts.width, ty + ts.height);
-      edge(tx, ty, tx, ty + ts.height);
-      edge(tx + ts.width, ty, tx + ts.width, ty + ts.height);
+      const edge = (x1: number, y1: number, x2: number, y2: number): LineEdgeItem =>
+        ({ kind: "edge", x1, y1, x2, y2, border: b, ...(rotate ? { rotate: rotate(Math.min(x1, x2), Math.min(y1, y2)) } : {}), ...(front ? { front: true } : {}), z });
+      page.items.push(...joinBoxBorders([
+        edge(tx, ty, tx + ts.width, ty),
+        edge(tx, ty + ts.height, tx + ts.width, ty + ts.height),
+        edge(tx, ty, tx, ty + ts.height),
+        edge(tx + ts.width, ty, tx + ts.width, ty + ts.height),
+      ]));
     }
     const ins = ts.insets;
     const inner = this.layoutFrame(ts.blocks, Math.max(ts.width - ins.l - ins.r, 1), fields, {
@@ -6922,8 +7830,9 @@ class Engine {
     // be consumed by measurement: snapshot.
     const snapshot = new Map(Array.from(this.counters, ([k, v]) => [k, [...v]]));
     const seenSnapshot = new Set(this.seenNumIds);
+    const sp = page.hfSp ?? page.sp;
     const origin = reserveBodyClearance
-      ? { x: page.sp.marginLeft + page.sp.gutter, y: page.sp.headerDistance }
+      ? { x: sp.marginLeft + sp.gutter, y: sp.headerDistance }
       : undefined;
     // A FOOTER paragraph framed to the PAGE (w:framePr vAnchor="page") is
     // positioned absolutely and consumes no footer flow, so it must not
@@ -6999,83 +7908,120 @@ class Engine {
   /** `total` is the document's page count: this engine may hold only the pages
    * it laid again. */
   private finalizeHeadersFooters(total: number, emitBorders = true): void {
-    for (const page of this.pages) {
-      if (page.discarded) {
-        page.hfStart = 0;
-        continue;
-      }
-      const sp = page.sp;
-      this.sp = sp; // frames built here must resolve anchors against this page's section
-      if (emitBorders) this.emitPageBorders(page);
-      page.hfStart = page.items.length;
-      const contentWidth = sp.pageWidth - sp.marginLeft - sp.marginRight - sp.gutter;
-      // Headers/footers share the body's text column, so their left origin
-      // includes the binding gutter (probe3-mirror-book: on a recto page the
-      // gutter sits on the left, so the header starts marginLeft+gutter in, level
-      // with the body). On even mirror pages the gutter is already folded into the
-      // right margin (gutter = 0 here); non-gutter docs are unaffected.
-      const hfOriginX = sp.marginLeft + sp.gutter;
-      const fields: FieldContext = {
-        pageNumber: () => page.displayNumber,
-        totalPages: () => total,
-        formatPageNumber: (n) => formatNumber(n, PAGE_FMT[sp.pageNumberFormat ?? "decimal"] ?? "decimal"),
-        styleRef: (name, lastOnPage) => this.resolveStyleRef(name, lastOnPage, page.physIndex),
-        // A REF names a body bookmark, so it reads the same on every page the
-        // header paints on. Word recomputes it on open here just as it does in
-        // the body, and the update pass caches the value it resolves to.
-        refText: (bookmark) => this.refBookmarkText(bookmark),
-        // Body statistics read the same on every page too.
-        textStats: () => this.resolveTextStats(),
+    for (const page of this.pages) this.finalizePageHeadersFooters(page, total, emitBorders);
+  }
+
+  /** Paint one page's borders, header and footer after its body; `total` is the page count its NUMPAGES fields show. */
+  private finalizePageHeadersFooters(page: InternalPage, total: number, emitBorders: boolean): void {
+    if (page.discarded) {
+      page.hfStart = 0;
+      return;
+    }
+    const sp = page.hfSp ?? page.sp;
+    this.sp = sp; // frames built here must resolve anchors against this page's section
+    if (emitBorders) this.emitPageBorders(page);
+    page.hfStart = page.items.length;
+    const contentWidth = sp.pageWidth - sp.marginLeft - sp.marginRight - sp.gutter;
+    // Headers/footers share the body's text column, so their left origin
+    // includes the binding gutter (probe3-mirror-book: on a recto page the
+    // gutter sits on the left, so the header starts marginLeft+gutter in, level
+    // with the body). On even mirror pages the gutter is already folded into the
+    // right margin (gutter = 0 here); non-gutter docs are unaffected.
+    const hfOriginX = sp.marginLeft + sp.gutter;
+    const fields: FieldContext = {
+      pageNumber: () => page.displayNumber,
+      totalPages: () => total,
+      formatPageNumber: (n) => formatNumber(n, PAGE_FMT[sp.pageNumberFormat ?? "decimal"] ?? "decimal"),
+      styleRef: (name, lastOnPage) => this.resolveStyleRef(name, lastOnPage, page.physIndex),
+      // A REF names a body bookmark, so it reads the same on every page the
+      // header paints on. Word recomputes it on open here just as it does in
+      // the body, and the update pass caches the value it resolves to.
+      refText: (bookmark) => this.refBookmarkText(bookmark),
+      // Body statistics read the same on every page too.
+      textStats: () => this.resolveTextStats(),
+    };
+    const header = this.doc.headers.get(page.headerRel ?? "");
+    if (header && header.blocks.length > 0) {
+      const snapshot = new Map(Array.from(this.counters, ([k, v]) => [k, [...v]]));
+      const seenSnapshot = new Set(this.seenNumIds);
+      this.hfMarginVTop = page.bodyTop;
+      const { items } = this.layoutFrame(header.blocks, contentWidth, fields, {
+        x: hfOriginX,
+        y: sp.headerDistance,
+      }, false, this.pageFieldFrameOverlay(header));
+      this.hfMarginVTop = null;
+      this.counters = snapshot;
+      this.seenNumIds = seenSnapshot;
+      for (const it of items) offsetItem(it, hfOriginX, sp.headerDistance);
+      page.items.push(...items);
+    }
+    const footer = this.doc.footers.get(page.footerRel ?? "");
+    if (footer && footer.blocks.length > 0) {
+      const overlayPageFrame = this.pageFieldFrameOverlay(footer);
+      // Numbering runs on through the footer's pieces and is restored after
+      // the whole footer, as when the footer is laid out in one piece.
+      const footerCounters = new Map(Array.from(this.counters, ([k, v]) => [k, [...v]]));
+      const footerSeen = new Set(this.seenNumIds);
+      const place = (blocks: Block[], x: number, y: number, width: number) => {
+        this.hfMarginVTop = page.bodyTop;
+        const { items } = this.layoutFrame(blocks, width, fields, { x, y }, false, overlayPageFrame);
+        this.hfMarginVTop = null;
+        for (const it of items) offsetItem(it, x, y);
+        page.items.push(...items);
       };
-      const header = this.doc.headers.get(page.headerRel ?? "");
-      if (header && header.blocks.length > 0) {
-        const snapshot = new Map(Array.from(this.counters, ([k, v]) => [k, [...v]]));
-        const seenSnapshot = new Set(this.seenNumIds);
-        this.hfMarginVTop = page.bodyTop;
-        const { items } = this.layoutFrame(header.blocks, contentWidth, fields, {
-          x: hfOriginX,
-          y: sp.headerDistance,
-        }, false, this.pageFieldFrameOverlay(header));
-        this.hfMarginVTop = null;
-        this.counters = snapshot;
-        this.seenNumIds = seenSnapshot;
-        for (const it of items) offsetItem(it, hfOriginX, sp.headerDistance);
-        page.items.push(...items);
+      // Before compatibility mode 15, a footer paragraph framed to the page
+      // (w:framePr vAnchor="page") sits at its frame's page Y, and the rest of
+      // the footer stacks up from the footer distance without it. us-courts-
+      // answer's 'Page N of M' frame lands on Word's 763.9pt; GovDocs 030685
+      // (a framed logo, then five address lines) printed the address lines
+      // below the page when the whole footer hung down from the frame.
+      const legacyPageFrame = (block: Block) =>
+        this.doc.compatibilityMode < 15 &&
+        block.type === "paragraph" &&
+        this.doc.effectiveParaProps(block).frame?.vAnchor === "page";
+      const flow = footer.blocks.filter((block) => !legacyPageFrame(block));
+      // Two passes: the flow's top depends on its own height, which
+      // anchored-shape resolution needs up front.
+      let flowTop = 0;
+      if (flow.length > 0) {
+        const measured = this.layoutFrame(flow, contentWidth, fields, undefined, false, overlayPageFrame);
+        this.counters = new Map(Array.from(footerCounters, ([k, v]) => [k, [...v]]));
+        this.seenNumIds = new Set(footerSeen);
+        flowTop = sp.pageHeight - sp.footerDistance - measured.height;
       }
-      const footer = this.doc.footers.get(page.footerRel ?? "");
-      if (footer && footer.blocks.length > 0) {
-        const overlayPageFrame = this.pageFieldFrameOverlay(footer);
-        // Two passes: the frame's page position depends on its own height,
-        // which anchored-shape resolution needs up front.
-        let snapshot = new Map(Array.from(this.counters, ([k, v]) => [k, [...v]]));
-        let seenSnapshot = new Set(this.seenNumIds);
-        const measured = this.layoutFrame(footer.blocks, contentWidth, fields, undefined, false, overlayPageFrame);
-        this.counters = snapshot;
-        this.seenNumIds = seenSnapshot;
-        const legacyPageFrame =
-          this.doc.compatibilityMode < 15 &&
-          footer.blocks.some(
-            (block) =>
-              block.type === "paragraph" &&
-              this.doc.effectiveParaProps(block).frame?.vAnchor === "page",
-          );
-        const top =
-          sp.pageHeight -
-          sp.footerDistance -
-          (legacyPageFrame ? 0 : measured.height);
-        snapshot = new Map(Array.from(this.counters, ([k, v]) => [k, [...v]]));
-        seenSnapshot = new Set(this.seenNumIds);
-        this.hfMarginVTop = page.bodyTop;
-        const { items } = this.layoutFrame(footer.blocks, contentWidth, fields, {
-          x: hfOriginX,
-          y: top,
-        }, false, overlayPageFrame);
-        this.hfMarginVTop = null;
-        this.counters = snapshot;
-        this.seenNumIds = seenSnapshot;
-        for (const it of items) offsetItem(it, hfOriginX, top);
-        page.items.push(...items);
+      // The flow and the frames are placed in document order, so numbering
+      // runs in that order. Consecutive paragraphs with the same frame
+      // properties share one frame and stack inside it.
+      const blocks = footer.blocks;
+      let flowPlaced = false;
+      for (let i = 0; i < blocks.length; i++) {
+        const block = blocks[i];
+        if (block.type !== "paragraph" || !legacyPageFrame(block)) {
+          if (!flowPlaced) place(flow, hfOriginX, flowTop, contentWidth);
+          flowPlaced = true;
+          continue;
+        }
+        const frame = this.doc.effectiveParaProps(block).frame!;
+        const group: Block[] = [block];
+        while (i + 1 < blocks.length && legacyPageFrame(blocks[i + 1])) {
+          const next = blocks[i + 1];
+          if (next.type !== "paragraph" || JSON.stringify(this.doc.effectiveParaProps(next).frame) !== JSON.stringify(frame)) break;
+          group.push(next);
+          i++;
+        }
+        const fr = this.resolveFrame(frame);
+        const width = fr.w ?? contentWidth;
+        const [base, span] =
+          fr.hAnchor === "page" ? [0, sp.pageWidth] :
+          fr.hAnchor === "margin" ? [sp.marginLeft, sp.pageWidth - sp.marginLeft - sp.marginRight] :
+          [hfOriginX, contentWidth];
+        let x = base + fr.x;
+        if (fr.x === 0 && fr.xAlign === "center") x = base + (span - width) / 2;
+        else if (fr.x === 0 && (fr.xAlign === "right" || fr.xAlign === "outside")) x = base + span - width;
+        place(group, x, fr.y, width);
       }
+      this.counters = footerCounters;
+      this.seenNumIds = footerSeen;
     }
   }
 
@@ -7157,7 +8103,7 @@ class Engine {
     if (tbl.grid.length > 0 && gridTotal >= target * 0.5 && (cellsDeclareWidths || cellsDeclareAutoWidths)) {
       const autoOnlyColumns = base.map((_, column) =>
         tbl.rows.every((row) => {
-          let gridPos = 0;
+          let gridPos = row.props.gridBefore ?? 0;
           for (const cell of row.cells) {
             if (gridPos === column) return cell.props.gridSpan === 1 && cell.props.widthAuto;
             gridPos += cell.props.gridSpan;
@@ -7167,7 +8113,7 @@ class Engine {
       );
       const fixedColumns = base.map((_, column) =>
         tbl.rows.some((row) => {
-          let gridPos = 0;
+          let gridPos = row.props.gridBefore ?? 0;
           for (const cell of row.cells) {
             if (gridPos === column) return cell.props.gridSpan === 1 && cell.props.width !== undefined;
             gridPos += cell.props.gridSpan;
@@ -7226,7 +8172,7 @@ class Engine {
       if (!nested && (tbl.props.widthPct ?? 1) < 0.95) {
         const declared = new Array<number>(base.length).fill(0);
         for (const row of tbl.rows) {
-          let gridPos = 0;
+          let gridPos = row.props.gridBefore ?? 0;
           for (const cell of row.cells) {
             if (cell.props.gridSpan === 1 && cell.props.width !== undefined) {
               declared[gridPos] = Math.max(declared[gridPos], cell.props.width);
@@ -7502,7 +8448,7 @@ class Engine {
     if (target <= 0) return null;
     const pref = new Array<number>(nCols).fill(0);
     for (const row of tbl.rows) {
-      let g = 0;
+      let g = row.props.gridBefore ?? 0;
       for (const cell of row.cells) {
         if (cell.props.gridSpan === 1 && g < nCols && cell.props.width !== undefined) {
           pref[g] = Math.max(pref[g], cell.props.width);
@@ -7580,8 +8526,9 @@ class Engine {
     // and still only 22 when the table has width to spare. Seeding a content
     // stub on top of `pad` let a freshly inserted column claim a share of the
     // table it never earned.
-    const minW = new Array<number>(nCols).fill(pad);
-    const prefW = new Array<number>(nCols).fill(pad);
+    const omitted = omittedGridWidths(tbl, nCols);
+    const minW = omitted.map((width) => Math.max(pad, width));
+    const prefW = [...minW];
     // Hard (non-negotiable) minimum: the demand of nested tables only. Word
     // squeezes TEXT below its longest word when a cell must shrink, but never
     // squeezes a nested table below its own minimum (grid4 L2/L3).
@@ -7591,7 +8538,7 @@ class Engine {
     // columns demand on their own. See spreadSpan below.
     const spans: { at: number; span: number; min: number; pref: number; hard: number }[] = [];
     for (const row of tbl.rows) {
-      let gridPos = 0;
+      let gridPos = row.props.gridBefore ?? 0;
       for (const cell of row.cells) {
         const span = cell.props.gridSpan;
         if (gridPos < nCols && cell.props.vMerge !== "continue") {
@@ -7694,7 +8641,7 @@ class Engine {
   private measureTableWidths(tbl: Table): { min: number; pref: number } {
     const nCols = Math.max(
       tbl.grid.length,
-      ...tbl.rows.map((r) => r.cells.reduce((a, c) => a + c.props.gridSpan, 0)),
+      ...tbl.rows.map(rowGridColumns),
     );
     const { minW, prefW, fudge } = this.columnMinPref(tbl, Math.max(1, nCols));
     // A nested table is a hard constraint on its host cell, so use the same
@@ -7910,9 +8857,7 @@ class Engine {
         : 0;
     const rows = tbl.rows;
     const nRows = rows.length;
-    const nCols =
-      tbl.grid.length ||
-      rows.reduce((m, r) => Math.max(m, r.cells.reduce((a, c) => a + c.props.gridSpan, 0)), 0);
+    const nCols = Math.max(tbl.grid.length, ...rows.map(rowGridColumns));
     // Conditional table-style borders participate in the boundary width too:
     // LightGrid's firstRow bottom rule is sz-18 (2.25pt) against a sz-8
     // insideH, and Word makes the header and first body row each taller by
@@ -7958,8 +8903,8 @@ class Engine {
     // top/bottom rule (probe-exactouter11/15: a live outer rule charges in
     // full, an all-nil row zeroes it, compat-invariant).
     const colWidths = (r: number, side: "top" | "bottom", fallback?: Border): number[] => {
-      const out: number[] = [];
-      let colStart = 0;
+      const out: number[] = new Array(rows[r].props.gridBefore ?? 0).fill(0);
+      let colStart = rows[r].props.gridBefore ?? 0;
       for (const c of rows[r].cells) {
         const own = c.props.borders?.[side];
         let w: number;
@@ -7971,13 +8916,15 @@ class Engine {
         for (let i = 0; i < Math.max(1, c.props.gridSpan); i++) out.push(w);
         colStart += c.props.gridSpan;
       }
-      while (out.length < nCols) out.push(bw(fallback));
+      while (out.length < nCols) out.push(0);
       return out;
     };
     /** Each grid column's top cell margin in row `r`. */
     const colTopPads = (r: number): number[] => {
       const fallback = this.cellMarginsOf(tbl, false).top ?? 0;
-      return rows[r].cells.flatMap((c) => Array<number>(Math.max(1, c.props.gridSpan)).fill(c.props.margins?.top ?? fallback));
+      return new Array<number>(rows[r].props.gridBefore ?? 0).fill(0).concat(
+        rows[r].cells.flatMap((c) => Array<number>(Math.max(1, c.props.gridSpan)).fill(c.props.margins?.top ?? fallback)),
+      );
     };
     const boundary = (k: number): number => {
       if (k === 0) return Math.max(0, ...colWidths(0, "top", tb?.top));
@@ -8127,18 +9074,26 @@ class Engine {
     return lead;
   }
 
-  private placeTable(tbl: Table): void {
+  /** Lay a table into the flow and return where its last part starts. A
+   * floating table that breaks across pages comes here with `floatX`, its
+   * left edge on the current page, and the cursor at its top. */
+  private placeTable(tbl: Table, floatX?: () => number): { page: InternalPage; top: number } {
     // Floating (tblpPr) tables leave the flow entirely: absolute position,
     // body text wraps around the float rect. Page/margin-anchored ones were
     // usually pre-placed by layoutBlocks so earlier text already wrapped.
-    if (tbl.props.floating) {
+    if (tbl.props.floating && !floatX) {
       this.placeFloatingTable(tbl);
-      return;
+      return { page: this.cur, top: this.y };
     }
     this.clearBannerSlot();
     this.lastParaSpacingAfter = 0;
     this.lastParaAfterPad = 0;
     this.lastParaWasEmpty = false;
+    // A paragraph that ends with a page break arms the next paragraph to open
+    // at the top of the new page. This table opens there instead, so the flag
+    // is used up here. Left armed, the paragraph after the table went back to
+    // the page top and was drawn over the table's first row.
+    this.suppressNextSpaceBefore = false;
     this.ensureTableBorders(tbl);
     const sourceTablePr = tbl.src ? child(tbl.src, "tblPr") : undefined;
     const sourceBorders = sourceTablePr ? child(sourceTablePr, "tblBorders") : undefined;
@@ -8163,6 +9118,7 @@ class Engine {
     // continuation row painted at column 1's x, overlapping the first row). A
     // page split keeps the same colX, so single-column tables are unaffected.
     const computeX0 = () => {
+      if (floatX) return floatX();
       const cw = this.colWidth;
       if (tbl.props.alignment === "center") return this.colX + (cw - tableWidth) / 2;
       // w:bidiVisual (RTL table) hugs the right margin unless explicitly aligned.
@@ -8189,7 +9145,7 @@ class Engine {
     // Lay out all rows up front so vertically-merged cells can be sized across
     // their spanned rows rather than inflating their starting row.
     const laidRows = tbl.rows.map((row, ri) => this.layoutRow(tbl, row, ri, widths));
-    const { heights: rowHeights, spanPaint } = this.computeRowHeights(tbl, laidRows);
+    const { heights: rowHeights, spanPaint } = this.computeRowHeights(tbl, laidRows, widths);
     const tableHeight =
       (s2 || this.rowTopLead(tbl, 0)) +
       rowHeights.reduce((sum, height) => sum + height, 0) +
@@ -8199,8 +9155,9 @@ class Engine {
     // A normal table cannot wrap beside a floating exclusion rectangle. If
     // its footprint would intersect one, Word moves the whole table below the
     // float (benchmark-edited: the inline fixed-width table follows the moved
-    // page-anchored table instead of painting through it).
-    for (let guard = 0; guard < 20; guard++) {
+    // page-anchored table instead of painting through it). A floating table
+    // keeps its own position.
+    for (let guard = 0; guard < 20 && !floatX; guard++) {
       const hit = (this.floats.get(this.cur) ?? []).find(
         (rect) =>
           this.y < rect.y1 &&
@@ -8226,6 +9183,11 @@ class Engine {
     let segTop = this.y;
     let segPage = this.cur;
     let segHasRows = false;
+    let segLastLaid = laidRows[0];
+    // Where the body rows start on a page whose only content above them is
+    // this table's header rows. A row there is at the top of its page: it
+    // never moves on and leaves the header rows alone.
+    let belowRepeatedHeaders = -Infinity;
     let moveEmitted = false;
     const markTableStart = () => {
       if (moveEmitted) return;
@@ -8248,6 +9210,7 @@ class Engine {
     // the first row. The matching bottom half is added after the final row.
     // Separated-border tables advance 2*spacing instead (outline to first
     // cell box).
+    const startsAtTop = this.pageIsEmptyAtCursor();
     if (tbl.rows.length > 0) this.y += s2 || this.rowTopLead(tbl, 0);
     for (const [key, ph] of spanPaint) {
       const ri = Math.floor(key / 1000);
@@ -8255,17 +9218,47 @@ class Engine {
       if (cl) cl.spanHeight = ph;
     }
 
+    // The least room in which the row can start on a page: all of it when it
+    // cannot split, else the first cut, from the top, that splitLaidRow
+    // accepts (two lines of a cell, a paragraph's widow lines, whole
+    // pictures and nested-row bands all follow from its rules).
+    const firstLineNeed = (row: TableRow, laid: (typeof laidRows)[number], height: number): number => {
+      if (
+        row.props.cantSplit || row.props.heightRule === "exact" || row.props.tblHeader ||
+        row.cells.some((cell) => cell.props.vMerge || cell.props.textDirection)
+      ) return height;
+      const bottoms = laid.cells.flatMap((cell) =>
+        cell.items.map((it) =>
+          it.kind === "text" ? it.lineTop + it.lineHeight :
+          it.kind === "image" || it.kind === "rect" ? it.y + it.height :
+          it.kind === "edge" ? Math.max(it.y1, it.y2) : 0,
+        ),
+      );
+      const cuts = [...new Set(bottoms)].filter((b) => b > 0 && b < height).sort((a, b) => a - b);
+      for (const cut of cuts) {
+        // Splitting shifts the continuation's items, so try it on copies.
+        const probe = {
+          ...laid,
+          cells: laid.cells.map((cell) => ({ ...cell, items: cell.items.map((it) => ({ ...it })) })),
+        };
+        if (this.splitLaidRow(probe, cut, 0, true)) return cut;
+      }
+      return height;
+    };
+
     for (let ri = 0; ri < tbl.rows.length; ri++) {
       const row = tbl.rows[ri];
       let laid = laidRows[ri];
       let rowHeight = rowHeights[ri];
-      const advance = () => {
+      // `need` is the room the row that continues on the next page needs
+      // there: all of it when it cannot split, else its first usable part.
+      const advance = (need: number) => {
         if (segHasRows && segmentBottom && segmentBottom.style !== "none") {
           this.cur.items.push({
             kind: "edge",
-            x1: x0,
+            x1: x0 + Math.min(...segLastLaid.cells.map((cell) => cell.x)),
             y1: this.y,
-            x2: x0 + widths.reduce((sum, width) => sum + width, 0),
+            x2: x0 + Math.max(...segLastLaid.cells.map((cell) => cell.x + cell.width)),
             y2: this.y,
             border: segmentBottom,
             role: "table-rule",
@@ -8295,7 +9288,13 @@ class Engine {
         // longtable header repeats at the same 25.0pt pitch on every page;
         // advancing by the bare content height ran each continuation page
         // 0.5pt high and drifted the 200-row grid a full row by page 9).
-        if (!row.props.tblHeader) {
+        // Word repeats the header rows only when a body row still fits
+        // below them. Header rows taller than the page would otherwise fill
+        // every new page and push the row on again (GovDocs1 073543 gave
+        // 4005 pages).
+        const headerH = headerRows.reduce((sum, hr) => sum + rowHeights[tbl.rows.indexOf(hr)], 0);
+        belowRepeatedHeaders = -Infinity;
+        if (!row.props.tblHeader && this.y + headerH + need <= this.bodyBottom + 0.01) {
           for (const hr of headerRows) {
             const hIdx = tbl.rows.indexOf(hr);
             const hLaid = this.layoutRow(tbl, hr, hIdx, widths);
@@ -8313,8 +9312,10 @@ class Engine {
             markTableStart();
             this.paintRow(tbl, hr, hIdx, hLaid, x0, widths, hH);
             segHasRows = true;
+            segLastLaid = hLaid;
             this.y += hH;
           }
+          if (headerRows.length > 0) belowRepeatedHeaders = this.y;
         }
       };
       // Word splits an ordinary row at the page boundary when both fragments
@@ -8362,7 +9363,8 @@ class Engine {
         // advance() and the split happens from the page top.
         const atColumnTop =
           this.pageIsEmptyAtCursor() ||
-          this.y <= this.cur.bodyTop + this.rowTopLead(tbl, ri) + 0.01;
+          this.y <= this.cur.bodyTop + this.rowTopLead(tbl, ri) + 0.01 ||
+          this.y <= belowRepeatedHeaders + 0.01;
         const cantSplitHolds =
           row.props.cantSplit === true &&
           (rowHeight <= this.cur.bodyBottom - this.cur.bodyTop + 0.01 || !atColumnTop);
@@ -8383,38 +9385,53 @@ class Engine {
         // strict cut (parity-rowsplit: a 2.4px overshoot moves).
         const keepSlack =
           this.rowNoteHeight(laid) > 0 || (this.cur.footnoteH[this.col] ?? 0) > 0 ? NOTE_SEP_H : 0;
-        const parts = canSplit ? this.splitLaidRow(laid, this.bodyBottom - this.y, keepSlack) : null;
+        // The kept part leaves room for the first piece of the row's notes.
+        const rowNotes = this.rowNoteHeight(laid);
+        const noteRoom = Number.isFinite(rowNotes) ? rowNotes : 0;
+        // A row at the top of its page, or taller than a page, gains nothing
+        // by moving on, so it splits even when a part holds only empty
+        // paragraphs (GovDocs1 048972: a row of text and empty paragraphs
+        // under a repeated header made 50 pages of headers alone, then ran
+        // off the page; 089704 and 086826: a nested table of tall empty rows
+        // ran off the page and its last rows were lost).
+        const mustSplit = atColumnTop || rowHeight > this.cur.bodyBottom - this.cur.bodyTop + 0.01;
+        let parts = canSplit ? this.splitLaidRow(laid, this.bodyBottom - this.y - noteRoom, keepSlack, mustSplit) : null;
+        // A row that cannot move on splits even when its notes leave no room
+        // for a line: the notes then continue on the next page.
+        if (!parts && canSplit && mustSplit && noteRoom > 0) parts = this.splitLaidRow(laid, this.bodyBottom - this.y, keepSlack, mustSplit);
         if (parts) {
           markTableStart();
           this.paintRow(tbl, row, ri, parts.top, x0, widths, parts.top.height);
           segHasRows = true;
+          segLastLaid = parts.top;
           if (segmentBottom && segmentBottom.style !== "none") {
             this.cur.items.push({
               kind: "edge",
-              x1: x0,
+              x1: x0 + Math.min(...parts.top.cells.map((cell) => cell.x)),
               y1: this.y + parts.top.height,
-              x2: x0 + widths.reduce((sum, width) => sum + width, 0),
+              x2: x0 + Math.max(...parts.top.cells.map((cell) => cell.x + cell.width)),
               y2: this.y + parts.top.height,
               border: segmentBottom,
               role: "table-rule",
             });
           }
           this.y += parts.top.height;
-          advance();
+          advance(firstLineNeed(row, parts.rest, parts.rest.height));
           laid = parts.rest;
           rowHeight = Math.max(laid.height, 0);
           continue;
         }
         // Nothing splittable: at the top of a page the row simply overflows
         // (old behavior); mid-page it moves whole and gets one more chance.
-        const topHalf = this.rowTopLead(tbl, ri);
-        if (this.pageIsEmptyAtCursor() || this.y <= this.cur.bodyTop + topHalf + 0.01) break;
-        advance();
+        if (atColumnTop) break;
+        advance(firstLineNeed(row, laid, rowHeight));
       }
       markTableStart();
       this.paintRow(tbl, row, ri, laid, x0, widths, rowHeight);
       segHasRows = true;
+      segLastLaid = laid;
       this.y += rowHeight;
+      if (ri < headerRows.length && startsAtTop && segPage === this.cur) belowRepeatedHeaders = this.y;
       // Separated cell borders: 2*spacing of vertical air between each row's
       // cell boxes (matching the horizontal gap), so the row-to-row boundary
       // shows two rules with a gap rather than one shared rule.
@@ -8439,6 +9456,7 @@ class Engine {
     if (tbl.rows.length > 0) this.y += s2 || this.rowBottomLead(tbl, tbl.rows.length - 1);
     if (s2) this.paintTableOutline(this.cur, tbl, x0, segTop, this.y, tableWidth);
     this.emitTableGrips(tbl, segPage, x0, widths, segTop, this.y);
+    return { page: segPage, top: segTop };
   }
 
   /** Outer table outline box for a separated-cell-border table (w:tblCellSpacing):
@@ -8454,14 +9472,16 @@ class Engine {
   ): void {
     const tb = tbl.props.borders;
     const x1 = x0 + tableWidth;
-    const edge = (b: Border | undefined, ex1: number, ey1: number, ex2: number, ey2: number) => {
-      if (!b || b.style === "none") return;
-      page.items.push({ kind: "edge", x1: ex1, y1: ey1, x2: ex2, y2: ey2, border: b, role: "table-rule" });
+    const edge = (b: Border | undefined, ex1: number, ey1: number, ex2: number, ey2: number): LineEdgeItem | undefined => {
+      if (!b || b.style === "none") return undefined;
+      return { kind: "edge", x1: ex1, y1: ey1, x2: ex2, y2: ey2, border: b, role: "table-rule" };
     };
-    edge(tb?.top, x0, y0, x1, y0);
-    edge(tb?.bottom, x0, y1, x1, y1);
-    edge(tb?.left, x0, y0, x0, y1);
-    edge(tb?.right, x1, y0, x1, y1);
+    page.items.push(...joinBoxBorders([
+      edge(tb?.top, x0, y0, x1, y0),
+      edge(tb?.bottom, x0, y1, x1, y1),
+      edge(tb?.left, x0, y0, x0, y1),
+      edge(tb?.right, x1, y0, x1, y1),
+    ]));
   }
 
   /** Resolve a floating table's absolute footprint (x/y/size) and per-row
@@ -8486,7 +9506,7 @@ class Engine {
     const tableWidth = gridW + s2 * (widths.length + 1);
 
     const laidRows = tbl.rows.map((row, ri) => this.layoutRow(tbl, row, ri, widths));
-    const { heights: rowHeights, spanPaint } = this.computeRowHeights(tbl, laidRows);
+    const { heights: rowHeights, spanPaint } = this.computeRowHeights(tbl, laidRows, widths);
     for (const [key, ph] of spanPaint) {
       const ri = Math.floor(key / 1000);
       const cl = laidRows[ri].cells.find((c) => c.cellIdx === key % 1000);
@@ -8498,16 +9518,7 @@ class Engine {
     const tableHeight =
       topLead + rowHeights.reduce((a, b) => a + b, 0) + Math.max(0, nRows - 1) * s2 + botLead;
 
-    // Horizontal: page origin is the sheet edge, margin origin the left margin,
-    // text origin the current column x. Alignment keywords span the anchor box.
-    const contentW = sp.pageWidth - sp.marginLeft - sp.marginRight - sp.gutter;
-    const hOriginX = fl.hAnchor === "page" ? 0 : fl.hAnchor === "margin" ? sp.marginLeft : this.colX;
-    const hRefW = fl.hAnchor === "page" ? sp.pageWidth : fl.hAnchor === "margin" ? contentW : this.colWidth;
-    let x: number;
-    if (fl.xAlign === "center") x = hOriginX + (hRefW - tableWidth) / 2;
-    else if (fl.xAlign === "right") x = hOriginX + hRefW - tableWidth;
-    else if (fl.xAlign === "left") x = hOriginX;
-    else x = hOriginX + (fl.x ?? 0);
+    let x = this.floatingTableX(tbl, tableWidth);
 
     const bodyH = sp.pageHeight - Math.abs(sp.marginTop) - Math.abs(sp.marginBottom);
     const vOriginY = fl.vAnchor === "page" ? 0 : fl.vAnchor === "margin" ? Math.abs(sp.marginTop) : this.y;
@@ -8548,6 +9559,21 @@ class Engine {
     return { x, y, tableWidth, tableHeight, topLead, widths, s2, laidRows, rowHeights };
   }
 
+  /** A floating table's left edge on the current page. Page origin is the
+   * sheet edge, margin origin the left margin, text origin the current column
+   * x. Alignment keywords span the anchor box. */
+  private floatingTableX(tbl: Table, tableWidth: number): number {
+    const fl = tbl.props.floating!;
+    const sp = this.cur.sp;
+    const contentW = sp.pageWidth - sp.marginLeft - sp.marginRight - sp.gutter;
+    const hOriginX = fl.hAnchor === "page" ? 0 : fl.hAnchor === "margin" ? sp.marginLeft : this.colX;
+    const hRefW = fl.hAnchor === "page" ? sp.pageWidth : fl.hAnchor === "margin" ? contentW : this.colWidth;
+    if (fl.xAlign === "center") return hOriginX + (hRefW - tableWidth) / 2;
+    if (fl.xAlign === "right") return hOriginX + hRefW - tableWidth;
+    if (fl.xAlign === "left") return hOriginX;
+    return hOriginX + (fl.x ?? 0);
+  }
+
   /** Register a floating table's square wrap rect on the current page so
    * paragraphs (including ones EARLIER in the flow) reflow around it — Word
    * reflows preceding content around a page/margin-anchored floating table. */
@@ -8570,16 +9596,30 @@ class Engine {
 
   /** Floating table (w:tblpPr): absolutely positioned against page/margin/
    * column origin, painted over an opaque white sheet, with body text wrapping
-   * square around it (leftFromText/… distances). Word does not split a floating
-   * table across pages, and the flow cursor is untouched — the table leaves the
-   * flow entirely, so earlier/later paragraphs on the page reflow around it. */
+   * square around it (leftFromText/… distances). The flow cursor is untouched
+   * — the table leaves the flow entirely, so earlier/later paragraphs on the
+   * page reflow around it. A table that runs past the page breaks across
+   * pages instead (see splitFloatingTable). */
   private placeFloatingTable(tbl: Table): void {
     const fl = tbl.props.floating!;
     this.ensureTableBorders(tbl);
     const page = this.cur;
+    const counters = new Map(Array.from(this.counters, ([k, v]) => [k, [...v]]));
+    const seenNumIds = new Set(this.seenNumIds);
     const { x, y, tableWidth, tableHeight, topLead, widths, s2, laidRows, rowHeights } =
       this.floatingTableGeom(tbl);
     const nRows = tbl.rows.length;
+    // A text-anchored table may not pass the body bottom. A page- or margin-
+    // anchored table may sit in the bottom margin, so it breaks only when it
+    // runs off the sheet.
+    const limit = fl.vAnchor === "text" ? this.bodyBottom : page.sp.pageHeight;
+    if (y + tableHeight > limit + 0.01) {
+      // The split lays the rows out again: count their list numbers once.
+      this.counters = counters;
+      this.seenNumIds = seenNumIds;
+      this.splitFloatingTable(tbl, y, tableWidth);
+      return;
+    }
 
     // Opaque white sheet behind the footprint: Word hides flow text and any
     // earlier floating table under a floating table's own rectangle (the two
@@ -8607,6 +9647,7 @@ class Engine {
     this.cur = page;
     this.y = y + topLead;
     const gridW = widths.reduce((a, b) => a + b, 0);
+    const firstItem = page.items.length;
     for (let ri = 0; ri < nRows; ri++) {
       this.paintRow(tbl, tbl.rows[ri], ri, laidRows[ri], x, widths, rowHeights[ri]);
       this.y += rowHeights[ri];
@@ -8628,6 +9669,14 @@ class Engine {
         });
       }
     }
+    // Word draws the pictures of a floating table above a later floating
+    // table that overlaps it, although that table's cells and text cover this
+    // one's (render-eval probe3-table-exotics--v05: the picture inserted in
+    // table A's cell shows whole over table B).
+    for (let i = firstItem; i < page.items.length; i++) {
+      const item = page.items[i];
+      if (item.kind === "image") item.front = true;
+    }
     if (s2) this.paintTableOutline(page, tbl, x, y, y + tableHeight, tableWidth);
     // Column-resize grips over each vertical boundary of the floating table.
     this.emitTableGrips(tbl, page, x, widths, y, y + tableHeight);
@@ -8648,6 +9697,67 @@ class Engine {
       });
       this.floats.set(page, list);
       this.floatWrapRegistered.set(tbl, page);
+    }
+  }
+
+  /** A floating table that does not fit below its position breaks across
+   * pages like an inline table: the rows that do not fit continue at the body
+   * top of the next page, at the tblpPr horizontal position on that page, with
+   * the header rows repeated and w:cantSplit kept. Without
+   * w:allowTextAfterFloatingTableBreak (not read, so always off) Word puts the
+   * text after the table on the page of its last part only, where the text
+   * wraps around that part. */
+  private splitFloatingTable(tbl: Table, top: number, tableWidth: number): void {
+    const fl = tbl.props.floating!;
+    const startPage = this.cur;
+    const startCol = this.col;
+    const startColX = this.colX;
+    const startY = this.y;
+    const spacing = [this.lastParaSpacingAfter, this.lastParaAfterPad, this.lastParaWasEmpty] as const;
+    // A part that continues in a later column of a multi-column section moves
+    // with that column: on the first page from the column the table started
+    // in, on later pages from the first column. A text-anchored table follows
+    // the column already.
+    const floatX = () =>
+      this.floatingTableX(tbl, tableWidth) +
+      (fl.hAnchor === "text" ? 0 : this.colX - (this.cur === startPage ? startColX : this.cur.colXs[0]));
+    const firstPage = this.pages.indexOf(startPage);
+    const firstItem = startPage.items.length;
+    this.y = top;
+    const last = this.placeTable(tbl, floatX);
+    // Pictures on the front layer, as in placeFloatingTable.
+    for (const page of this.pages.slice(firstPage)) {
+      for (let i = page === startPage ? firstItem : 0; i < page.items.length; i++) {
+        const item = page.items[i];
+        if (item.kind === "image") item.front = true;
+      }
+    }
+    const x = floatX();
+    const list = this.floats.get(this.cur) ?? [];
+    list.push({
+      x0: x - fl.dist.l,
+      x1: x + tableWidth + fl.dist.r,
+      y0: last.top - fl.dist.t,
+      y1: this.y + fl.dist.b,
+      mode: "square",
+    });
+    this.floats.set(this.cur, list);
+    this.floatWrapRegistered.set(tbl, this.cur);
+    // Later floating tables avoid the last part (w:tblOverlap="never").
+    this.floatingTablePositions.set(tbl, {
+      page: this.cur,
+      x,
+      y: last.top,
+      width: tableWidth,
+      height: this.y - last.top,
+      allowOverlap: fl.allowOverlap,
+    });
+    if (this.cur === startPage && this.col === startCol) {
+      // The table fit after all: the flow goes on as if it had not been there.
+      this.y = startY;
+      [this.lastParaSpacingAfter, this.lastParaAfterPad, this.lastParaWasEmpty] = spacing;
+    } else {
+      this.y = this.columnStartY(this.col);
     }
   }
 
@@ -8704,9 +9814,10 @@ class Engine {
     this.col = 0;
     this.y = y;
     const frameTop = this.y;
+    const firstItem = fake.items.length;
     if (tbl.rows.length > 0) this.y += this.rowTopLead(tbl, 0);
     const laidRows = tbl.rows.map((row, ri) => this.layoutRow(tbl, row, ri, widths, fields));
-    const { heights: rowHeights, spanPaint } = this.computeRowHeights(tbl, laidRows);
+    const { heights: rowHeights, spanPaint } = this.computeRowHeights(tbl, laidRows, widths, fields);
     for (const [key, ph] of spanPaint) {
       const ri = Math.floor(key / 1000);
       const cl = laidRows[ri].cells.find((c) => c.cellIdx === key % 1000);
@@ -8736,6 +9847,14 @@ class Engine {
     // Nested tables are resizable too (the cover-letter layout puts every
     // user table inside a layout cell).
     if (tbl.src) this.emitTableGrips(tbl, fake, x0 + (tbl.props.indent ?? 0), widths, frameTop, this.y);
+    // paraSeq numbers the paragraphs of ONE cell. In the frame that holds
+    // this table, the numbers of its cells collide with each other and with
+    // the frame's own paragraphs, so a row split took separate nested rows
+    // for one paragraph and refused every cut (GovDocs1 086826, 089704).
+    for (let i = firstItem; i < fake.items.length; i++) {
+      const item = fake.items[i];
+      if (item.kind === "text") item.paraSeq = undefined;
+    }
     const endY = this.y;
     this.y = saveY;
     this.cur = saveCur;
@@ -8753,6 +9872,10 @@ class Engine {
     avail: number,
     /** Extra depth text glyphs may reach past the drawn cut (note fill band). */
     keepSlack = 0,
+    /** The row cannot move on (it is at the top of its page, or taller than
+     * a page): it may split at any line, and either part may hold only empty
+     * lines, but the part that stays needs a line of a cell that goes on. */
+    mustSplit = false,
   ): { top: typeof laid; rest: typeof laid } | null {
     if (avail < 12) return null;
     const bottomOf = (it: PageItem): number =>
@@ -8792,7 +9915,14 @@ class Engine {
         if (hRules.length < 2 || top < hRules[0] - 0.5 || bottom > hRules[hRules.length - 1] + 0.5) {
           return undefined;
         }
-        for (const r of hRules) if (r >= bottom - 0.5) return r;
+        let bandTop = hRules[0];
+        for (const r of hRules) {
+          if (r <= top + 0.5) bandTop = r;
+          if (r >= bottom - 0.5) {
+            // A nested row taller than a page must split at its text lines.
+            return r - bandTop <= this.cur.bodyBottom - this.cur.bodyTop + 0.5 ? r : undefined;
+          }
+        }
         return undefined;
       };
       const keeps = (it: PageItem) => {
@@ -8880,13 +10010,12 @@ class Engine {
     const anyRest = partitions.some(({ rest }) => rest.length > 0);
     if (!anyKept || !anyRest) return null;
 
-    // A non-empty fragment must hold usable content: a text line with visible
-    // characters, an image, or a drawing. Empty-text spans are caret anchors
-    // and edges/rects are paragraph decorations (borders, shading) - a
-    // fragment made only of those is not content Word would strand on its own
-    // page, so the row moves whole instead (msa: the signature row's
-    // continuation held only the paragraph-border rule, which split off and
-    // painted as a bare black bar at the top of the next page).
+    // Each row fragment must hold usable content somewhere in the row: a text
+    // line with visible characters, an image, or a drawing. An empty cell's
+    // caret anchor can share a fragment with another cell's visible content.
+    // When either fragment holds only caret anchors or paragraph decorations,
+    // move the row whole (msa: the signature row's continuation held only the
+    // paragraph-border rule, which painted as a bare black bar on the next page).
     const hasVisibleContent = (items: PageItem[]) =>
       items.some(
         (it) =>
@@ -8895,12 +10024,10 @@ class Engine {
           it.kind === "path" ||
           it.kind === "wordart",
       );
+    const hasLine = (items: PageItem[]) => items.some((it) => it.kind === "text");
     if (
-      partitions.some(
-        ({ keep, rest }) =>
-          (keep.length > 0 && !hasVisibleContent(keep)) ||
-          (rest.length > 0 && !hasVisibleContent(rest)),
-      )
+      !partitions.some(({ keep, rest }) => hasVisibleContent(keep) || (mustSplit && hasLine(keep) && rest.length > 0)) ||
+      (!mustSplit && !partitions.some(({ rest }) => hasVisibleContent(rest)))
     ) {
       return null;
     }
@@ -8917,8 +10044,10 @@ class Engine {
 
     // Keep a two-line boundary when text in the same cell continues. This is
     // why parity2-nestedtables moves its three-line rows whole instead of
-    // leaving one line on the next page.
+    // leaving one line on the next page. A row that cannot move on splits
+    // at any line.
     if (
+      !mustSplit &&
       partitions.some(({ keep, rest }) => {
         const keptLines = lineTops(keep).length;
         const restLines = lineTops(rest).length;
@@ -8978,6 +10107,36 @@ class Engine {
     for (const { cell, trailing, grips, keep, rest } of partitions) {
       const flowItems = cell.items.filter((it) => it.kind !== "grip");
       const keepTop = flowItems.length > 0 ? Math.min(...flowItems.map(topOf)) : 0;
+      // Nested cell fills and vertical rules span the text cut. Give each
+      // fragment its own piece before finding the continuation's anchor;
+      // a full-height decoration would hold that anchor above the cut.
+      const spanningPaint = new Set(flowItems.filter((it) =>
+        topOf(it) < cutH && bottomOf(it) > cutH && (
+          (it.kind === "rect" && it.role === "table-fill") ||
+          (it.kind === "edge" && it.role === "table-rule" && Math.abs(it.x1 - it.x2) < 0.01)
+        ),
+      ));
+      if (spanningPaint.size > 0) {
+        const kept = new Set(keep);
+        const remaining = new Set(rest);
+        keep.length = 0;
+        rest.length = 0;
+        // Preserve paint order so the cell background stays behind its text.
+        for (const it of flowItems) {
+          if (spanningPaint.has(it)) {
+            if (it.kind === "rect") {
+              keep.push({ ...it, height: cutH - it.y });
+              rest.push({ ...it, y: cutH, height: it.y + it.height - cutH });
+            } else if (it.kind === "edge") {
+              keep.push({ ...it, y1: topOf(it), y2: cutH });
+              rest.push({ ...it, y1: cutH, y2: bottomOf(it) });
+            }
+          } else {
+            if (kept.has(it)) keep.push(it);
+            if (remaining.has(it)) rest.push(it);
+          }
+        }
+      }
       // Word re-applies the row's top inset when a row RESUMES on the next
       // page: staging-grid4's continuation pages both place the first
       // "deep row N" line at the same offset the row's ORIGINAL first line
@@ -9018,10 +10177,10 @@ class Engine {
     };
   }
 
-  /** Grid-column index where each cell of a row starts (honoring gridSpan). */
+  /** Grid-column index where each cell starts, including gridBefore and gridSpan. */
   private cellGridPositions(row: TableRow): number[] {
     const pos: number[] = [];
-    let g = 0;
+    let g = row.props.gridBefore ?? 0;
     for (const c of row.cells) {
       pos.push(g);
       g += c.props.gridSpan;
@@ -9055,6 +10214,8 @@ class Engine {
   private computeRowHeights(
     tbl: Table,
     laidRows: { cells: { items: PageItem[]; height: number; x: number; width: number; cellIdx: number }[]; height: number }[],
+    widths: number[],
+    fields?: FieldContext,
   ): { heights: number[]; spanPaint: Map<number, number> } {
     const n = tbl.rows.length;
     const heights = new Array<number>(n).fill(0);
@@ -9087,6 +10248,24 @@ class Engine {
         avail = m.height;
       }
       spanPaint.set(m.ri * 1000 + m.ci, avail);
+      // Vertical text in a merged cell runs along the whole merged height, not
+      // the first row's (GovDocs1 039756: a btLr heading over a 12pt first row
+      // broke into two-letter lines). Lay the cell out again at that length.
+      const cell = tbl.rows[m.ri].cells[m.ci];
+      const dir = cell.props.textDirection;
+      if (dir === "btLr" || dir === "tbRl") {
+        const { counters, seenNumIds } = this;
+        const start = this.mergedRotatedCounters.get(cell);
+        if (start) {
+          this.counters = new Map(Array.from(start.counters, ([k, v]) => [k, [...v]]));
+          this.seenNumIds = new Set(start.seen);
+        }
+        const again = this.layoutRow(tbl, tbl.rows[m.ri], m.ri, widths, fields, new Map([[m.ci, avail]]));
+        this.counters = counters;
+        this.seenNumIds = seenNumIds;
+        const cells = laidRows[m.ri].cells;
+        cells[cells.findIndex((c) => c.cellIdx === m.ci)] = again.cells[m.ci];
+      }
     }
     return { heights, spanPaint };
   }
@@ -9097,6 +10276,9 @@ class Engine {
     rowIdx: number,
     widths: number[],
     fields?: FieldContext,
+    /** Full height of a vertically merged rotated cell, by cell index. Only
+     * these cells are laid out. */
+    mergedHeights?: Map<number, number>,
   ): { cells: { items: PageItem[]; height: number; x: number; width: number; cellIdx: number; spanHeight?: number; rotated?: boolean }[]; height: number } {
     const defaults = this.cellMarginsOf(tbl, false);
     // Side INSETS from the cell's grid boundaries. Left: the cell's own
@@ -9115,7 +10297,7 @@ class Engine {
     const totalW = sum(widths, 0, widths.length);
     const bidi = tbl.props.bidiVisual === true;
     const geometry: { x: number; width: number; margins: typeof defaults }[] = [];
-    let gridPos = 0;
+    let gridPos = row.props.gridBefore ?? 0;
     for (let ci = 0; ci < row.cells.length; ci++) {
       const cell = row.cells[ci];
       const span = cell.props.gridSpan;
@@ -9169,7 +10351,7 @@ class Engine {
         cells[ci] = { items: [], height: 0, x, width: w, cellIdx: ci };
         continue;
       }
-      if (cell.props.textDirection) continue;
+      if (cell.props.textDirection || mergedHeights) continue;
       const innerWidth = Math.max(4, w - (m.left ?? 0) - (m.right ?? 0));
       const { items, height } = this.layoutFrame(
         cell.blocks,
@@ -9191,12 +10373,22 @@ class Engine {
       const cell = row.cells[ci];
       const dir = cell.props.textDirection;
       if ((dir !== "btLr" && dir !== "tbRl") || cell.props.vMerge === "continue") continue;
+      if (mergedHeights && !mergedHeights.has(ci)) continue;
+      if (cell.props.vMerge === "restart" && !mergedHeights) {
+        this.mergedRotatedCounters.set(cell, {
+          counters: new Map(Array.from(this.counters, ([k, v]) => [k, [...v]])),
+          seen: new Set(this.seenNumIds),
+        });
+      }
       const { x, width: w, margins: m } = geometry[ci];
+      const mergedHeight = mergedHeights?.get(ci);
       const frameWidth = Math.max(
         4,
-        row.props.heightRule === "exact"
-          ? (row.props.height ?? measuredContentH)
-          : Math.max(row.props.heightRule === "auto" ? 0 : (row.props.height ?? 0), measuredContentH),
+        mergedHeight !== undefined
+          ? mergedHeight - (m.top ?? 0) - (m.bottom ?? 0)
+          : row.props.heightRule === "exact"
+            ? (row.props.height ?? measuredContentH)
+            : Math.max(row.props.heightRule === "auto" ? 0 : (row.props.height ?? 0), measuredContentH),
       );
       const { items, height: frameHeight } = this.layoutFrame(
         cell.blocks,
@@ -9313,7 +10505,7 @@ class Engine {
     const s2 = 2 * (tbl.props.cellSpacing ?? 0);
     // Grid column start per cell (gridSpan-aware), for conditional banding.
     const colStartByIdx = new Map<number, number>();
-    let gp = 0;
+    let gp = row.props.gridBefore ?? 0;
     for (const c of row.cells) {
       colStartByIdx.set(row.cells.indexOf(c), gp);
       gp += c.props.gridSpan;
@@ -9387,9 +10579,11 @@ class Engine {
 
       // Exact-height rows CLIP overflowing content (Word: content past the
       // fixed row height is hidden, not spilled onto the page - e.g. the
-      // For Sale flyer's full-page fixed cell). Drop items whose top starts
-      // below the row bottom. A vertical-merge restart clips at the end of
-      // its full merged cell, not at the end of its first source row.
+      // For Sale flyer's full-page fixed cell). A line that starts inside
+      // the row but crosses its bottom is drawn clipped to the row box
+      // (TextItem.clip); items whose top starts below the row bottom are
+      // dropped. A vertical-merge restart clips at the end of its full
+      // merged cell, not at the end of its first source row.
       //
       // probe-exactoverflow sweeps 1..160 paragraphs in a 260tw exact row, plus
       // a TOC field, w:cantSplit, and the row at the page foot. Word's export
@@ -9404,11 +10598,16 @@ class Engine {
       const rowBottom = y + (cell.props.vMerge === "restart" ? cellH : rowHeight);
       for (const it of cellLay.items) {
         offsetItem(it, cx, y + dy);
-        if (clip && it.kind === "text" && it.lineTop !== undefined && it.lineTop >= rowBottom - 0.5) continue;
-        if (clip && it.kind === "text" && it.baseline > rowBottom + 1) continue;
+        if (clip && it.kind === "text" && it.lineTop >= rowBottom - 0.01) continue;
+        if (clip && it.kind === "text" && it.lineTop + it.lineHeight > rowBottom + 0.01) it.clip = { top: y, bottom: rowBottom };
         // Cell footnotes bind to the page painting this partition (split
-        // rows carry their references to the continuation page).
-        if (it.kind === "text" && it.noteId !== undefined) this.registerFootnote(it.noteId, page);
+        // rows carry their references to the continuation page). The note
+        // area starts below the whole row, as the row-fit test assumes; a
+        // split row's last line may reach NOTE_SEP_H into the separator band
+        // (keepSlack in the row loop).
+        if (it.kind === "text" && it.noteId !== undefined) {
+          this.registerFootnote(it.noteId, page, y + rowHeight - NOTE_SEP_H);
+        }
         page.items.push(it);
       }
 
@@ -9463,18 +10662,12 @@ class Engine {
     const left = pick(cb?.left, condBorders?.left, tb?.left, tb?.insideV, firstCol);
     const right = pick(cb?.right, condBorders?.right, tb?.right, tb?.insideV, lastCol);
 
-    if (top) {
-      page.items.push({ kind: "edge", x1: x, y1: y, x2: x + w, y2: y, border: top, role: "table-rule" });
-    }
-    if (bottom) {
-      page.items.push({ kind: "edge", x1: x, y1: y + h, x2: x + w, y2: y + h, border: bottom, role: "table-rule" });
-    }
-    if (left) {
-      page.items.push({ kind: "edge", x1: x, y1: y, x2: x, y2: y + h, border: left, role: "table-rule" });
-    }
-    if (right) {
-      page.items.push({ kind: "edge", x1: x + w, y1: y, x2: x + w, y2: y + h, border: right, role: "table-rule" });
-    }
+    page.items.push(...joinBoxBorders([
+      top ? { kind: "edge", x1: x, y1: y, x2: x + w, y2: y, border: top, role: "table-rule" } : undefined,
+      bottom ? { kind: "edge", x1: x, y1: y + h, x2: x + w, y2: y + h, border: bottom, role: "table-rule" } : undefined,
+      left ? { kind: "edge", x1: x, y1: y, x2: x, y2: y + h, border: left, role: "table-rule" } : undefined,
+      right ? { kind: "edge", x1: x + w, y1: y, x2: x + w, y2: y + h, border: right, role: "table-rule" } : undefined,
+    ]));
     // Diagonal cell borders (w:tcBorders tl2br / tr2bl): corner-to-corner
     // strokes inside the cell box (probe3-table-exotics "diag" cell paints
     // both, forming an X).
@@ -9599,7 +10792,7 @@ function bodySplit(page: InternalPage, point: IncrPoint): { start: number; end: 
   return { start, end: start + point.pageItemCount };
 }
 
-function sameNumbers(a: Map<number, number>, b: Map<number, number>): boolean {
+function sameNumbers(a: Map<number, number | string>, b: Map<number, number | string>): boolean {
   if (a.size !== b.size) return false;
   for (const [id, n] of a) if (b.get(id) !== n) return false;
   return true;
@@ -9674,6 +10867,7 @@ function isEmptyParagraph(p: Paragraph): boolean {
   for (const child of p.children) {
     const runs = child.type === "run" ? [child] : child.runs;
     for (const r of runs) {
+      if (r.inBalloon) continue;
       for (const rc of r.content) {
         if (rc.kind === "text") {
           if (rc.text.length > 0) return false;
@@ -9696,6 +10890,8 @@ function isPageBreakOnlyParagraph(p: Paragraph): boolean {
   for (const child of p.children) {
     const runs = child.type === "run" ? [child] : child.runs;
     for (const r of runs) {
+      // Printed markup: deleted text is not on the line (Run.inBalloon).
+      if (r.inBalloon) continue;
       for (const rc of r.content) {
         if (rc.kind === "text") {
           if (rc.text.length > 0) return false;
@@ -9765,6 +10961,31 @@ function sameParagraphBorderBox(a: ParaProps, b: ParaProps): boolean {
   return (
     (a.indentLeft ?? 0) - (a.indentHanging ?? 0) === (b.indentLeft ?? 0) - (b.indentHanging ?? 0) &&
     (a.indentRight ?? 0) === (b.indentRight ?? 0)
+  );
+}
+
+/** The height a paragraph needs at a page bottom to start there: its first
+ * line, or its first two under widow/orphan control. */
+function openingHeight(lines: { height: number }[], props: ParaProps): number {
+  const n = props.widowControl !== false && lines.length > 1 ? 2 : 1;
+  return lines.slice(0, n).reduce((sum, line) => sum + line.height, 0);
+}
+
+/** Equal frame properties: two blocks with these share one frame. */
+function sameFrame(a: ResolvedFrame, b: ResolvedFrame): boolean {
+  return (
+    a.w === b.w &&
+    a.h === b.h &&
+    a.hRule === b.hRule &&
+    a.x === b.x &&
+    a.y === b.y &&
+    a.hAnchor === b.hAnchor &&
+    a.vAnchor === b.vAnchor &&
+    a.xAlign === b.xAlign &&
+    a.yAlign === b.yAlign &&
+    a.wrap === b.wrap &&
+    a.hSpace === b.hSpace &&
+    a.vSpace === b.vSpace
   );
 }
 
@@ -9927,6 +11148,30 @@ function distributePctColumns(grid: number[], tableWidth: number, margins: numbe
   return widths;
 }
 
+function rowGridColumns(row: TableRow): number {
+  return (row.props.gridBefore ?? 0) + row.cells.reduce((n, cell) => n + cell.props.gridSpan, 0) + (row.props.gridAfter ?? 0);
+}
+
+/** Omitted columns retain their grid widths; row widths supply missing columns. */
+function omittedGridWidths(tbl: Table, nCols: number): number[] {
+  const widths = new Array<number>(nCols).fill(0);
+  for (const row of tbl.rows) {
+    const before = row.props.gridBefore ?? 0;
+    const after = row.props.gridAfter ?? 0;
+    for (const [start, count, preferred] of [
+      [0, before, row.props.widthBefore ?? 0],
+      [rowGridColumns(row) - after, after, row.props.widthAfter ?? 0],
+    ]) {
+      const missing = Math.max(0, start + count - Math.max(start, tbl.grid.length));
+      const fallback = missing > 0 ? Math.max(0, preferred - sum(tbl.grid, start, start + count)) / missing : 0;
+      for (let i = start; i < start + count; i++) {
+        widths[i] = Math.max(widths[i], tbl.grid[i] ?? fallback);
+      }
+    }
+  }
+  return widths;
+}
+
 function resolveGrid(
   tbl: Table,
   available: number,
@@ -9967,13 +11212,15 @@ function resolveGrid(
   );
   let widths = tbl.grid.length > 0 ? [...tbl.grid] : [];
   let total = widths.reduce((a, b) => a + b, 0);
-  if (widths.length === 0 || total < 1) {
-    // No usable grid: distribute the target width equally over the columns.
-    const cols =
-      widths.length > 0
-        ? widths.length
-        : Math.max(1, ...tbl.rows.map((r) => r.cells.reduce((a, c) => a + c.props.gridSpan, 0)));
-    return new Array(cols).fill(Math.min(target, available) / cols);
+  const cols = Math.max(1, widths.length, ...tbl.rows.map(rowGridColumns));
+  if (widths.length < cols || total < 1) {
+    const omitted = omittedGridWidths(tbl, cols);
+    widths = Array.from({ length: cols }, (_, i) => widths[i] ?? omitted[i]);
+    total = widths.reduce((a, b) => a + b, 0);
+    const missing = widths.filter((width) => width === 0).length;
+    const fallback = missing > 0 ? Math.max(0, Math.min(target, available) - total) / missing : 0;
+    widths = widths.map((width) => width || fallback);
+    total = widths.reduce((a, b) => a + b, 0);
   }
   // Scale the grid to an explicit table width, or shrink to fit the column. A
   // PERCENTAGE table splits by content share (distributePctColumns); every
@@ -10003,6 +11250,7 @@ function sectionHasColumnBreak(section: Section): boolean {
     for (const child of block.children) {
       const runs = child.type === "run" ? [child] : child.runs;
       for (const r of runs) {
+        if (r.inBalloon) continue;
         for (const c of r.content) {
           if (c.kind === "break" && c.breakType === "column") return true;
         }
@@ -10012,37 +11260,18 @@ function sectionHasColumnBreak(section: Section): boolean {
   return false;
 }
 
-/** A paragraph that OPENS with a page/column break (before any real content,
- * with content following) is a break-before: return its type and source run. A
- * break-only paragraph, or one whose first content is text/tab/image, returns
- * undefined (kept on the old flow). */
-function leadingBreakOf(para: Paragraph): { type: "page" | "column"; run: Run } | undefined {
-  let br: { type: "page" | "column"; run: Run } | undefined;
+/** Does the paragraph hold a page or column break anywhere? */
+function hasHardBreak(para: Paragraph): boolean {
   for (const child of para.children) {
     const runs = child.type === "run" ? [child] : child.runs;
     for (const r of runs) {
+      if (r.inBalloon) continue;
       for (const c of r.content) {
-        if (!br) {
-          if (c.kind === "break") {
-            if (c.breakType === "page" || c.breakType === "column") {
-              br = { type: c.breakType, run: r };
-              continue;
-            }
-            return undefined; // a line break opens the paragraph
-          }
-          if (c.kind === "text" && c.text.length === 0) continue;
-          return undefined; // real content precedes any break
-        }
-        // After the opening break: any real content confirms break-before.
-        if (c.kind === "text") {
-          if (c.text.length > 0) return br;
-          continue;
-        }
-        return br;
+        if (c.kind === "break" && (c.breakType === "page" || c.breakType === "column")) return true;
       }
     }
   }
-  return undefined; // break with nothing after it (break-only paragraph)
+  return false;
 }
 
 /** The widest laid line in a shape's freshly measured frame, px. Must be read
@@ -10054,12 +11283,173 @@ function measuredTextWidth(items: PageItem[]): number {
   return widest;
 }
 
+/** Top and bottom of an item's box (y down, page or frame px). */
+function itemTop(item: PageItem): number {
+  switch (item.kind) {
+    case "text":
+      return item.lineTop;
+    case "edge":
+    case "grip":
+      return Math.min(item.y1, item.y2);
+    default:
+      return item.y;
+  }
+}
+
+function itemBottom(item: PageItem): number {
+  switch (item.kind) {
+    case "text":
+      return item.lineTop + item.lineHeight;
+    case "edge":
+    case "grip":
+      return Math.max(item.y1, item.y2);
+    default:
+      return item.y + item.height;
+  }
+}
+
+/** Heights at which a laid note may split: the foot of a text line or of a
+ * table row rule that no other item crosses, with more content below it.
+ * Cell borders and fills cross every line of their row, so a table splits
+ * only between rows. A cut inside a paragraph must leave at least two of
+ * its lines on each side (widow and orphan control). The list ends with the
+ * note's full height. */
+function noteCuts(items: PageItem[], height: number): number[] {
+  const flow = items.filter((it) => it.kind !== "grip");
+  const boxes = flow.map((it) => ({ top: itemTop(it), bottom: itemBottom(it) }));
+  const candidates = new Set<number>();
+  // Row rules: a cut on one is between rows, where the widow rule does not
+  // apply (cell paragraphs of different rows share paraSeq numbers).
+  const rules = new Set<number>();
+  const paraLines = new Map<number, Set<number>>();
+  for (const it of flow) {
+    if (it.kind === "text") {
+      candidates.add(it.lineTop + it.lineHeight);
+      if (it.paraSeq !== undefined) {
+        const tops = paraLines.get(it.paraSeq) ?? new Set<number>();
+        tops.add(Math.round(it.lineTop * 100) / 100);
+        paraLines.set(it.paraSeq, tops);
+      }
+    } else if (it.kind === "edge" && Math.abs(it.y1 - it.y2) < 0.01) {
+      candidates.add(it.y1);
+      rules.add(it.y1);
+    }
+  }
+  const keepsWidowRule = (cut: number): boolean => {
+    for (const tops of paraLines.values()) {
+      let above = 0;
+      for (const top of tops) if (top < cut - 0.5) above++;
+      const below = tops.size - above;
+      if (above > 0 && below > 0 && (above < 2 || below < 2)) return false;
+    }
+    return true;
+  };
+  const cuts: number[] = [];
+  for (const cut of [...candidates].sort((a, b) => a - b)) {
+    if (cut <= 0.5 || cut >= height - 0.5) continue;
+    if (boxes.some((box) => box.top < cut - 0.5 && box.bottom > cut + 0.5)) continue;
+    if (!boxes.some((box) => box.top >= cut - 0.5)) continue;
+    if (!rules.has(cut) && !keepsWidowRule(cut)) continue;
+    cuts.push(cut);
+  }
+  cuts.push(height);
+  return cuts;
+}
+
+/** Split a note part at its deepest cut within `room`. The kept items stay as
+ * they are; the rest are copied and moved up to start at 0. With `force`, a
+ * part whose first piece does not fit still gives up that piece. Null when
+ * nothing fits. */
+function splitNote(part: NotePart, room: number, force: boolean): { keep: NotePart; rest: NotePart } | null {
+  let cut = 0;
+  for (const c of part.cuts) {
+    if (c < part.height - 0.01 && c <= room + 0.01) cut = c;
+  }
+  if (cut === 0 && force && part.cuts.length > 1) cut = part.cuts[0];
+  if (cut === 0) return null;
+  const keepItems: PageItem[] = [];
+  const restItems: PageItem[] = [];
+  let restTop = part.height;
+  for (const it of part.items) {
+    const top = itemTop(it);
+    if (top < cut - 0.5) {
+      keepItems.push(it);
+    } else {
+      // A row rule on the cut closes the kept rows and opens the rest.
+      if (it.kind === "edge" && Math.abs(it.y1 - it.y2) < 0.01 && Math.abs(it.y1 - cut) <= 0.5) keepItems.push(it);
+      restItems.push(it);
+      if (it.kind !== "grip") restTop = Math.min(restTop, top);
+    }
+  }
+  // The continued part starts at its first line: a paragraph gap at the cut
+  // stays behind.
+  const shift = Math.max(cut, restTop);
+  const moved = restItems.map((it) => {
+    const copy = { ...it };
+    offsetItem(copy, 0, -shift);
+    return copy;
+  });
+  return {
+    keep: { ...part, items: keepItems, height: cut, cuts: part.cuts.filter((c) => c <= cut + 0.01) },
+    rest: {
+      ...part,
+      items: moved,
+      height: part.height - shift,
+      cuts: part.cuts.filter((c) => c > shift + 0.01).map((c) => c - shift),
+      continued: true,
+    },
+  };
+}
+
+/** Clip a positioned item to a box that ends at `bottom` (page px): an
+ * exact-height frame. Returns false for an item that starts below the box.
+ * A text line or picture that crosses the bottom is cut there; shading and
+ * rules are shortened. */
+function clipToBottom(item: PageItem, top: number, bottom: number): boolean {
+  switch (item.kind) {
+    case "text":
+      if (item.lineTop >= bottom - 0.01) return false;
+      if (item.lineTop + item.lineHeight > bottom + 0.01) {
+        item.clip = { top: Math.max(top, item.clip?.top ?? top), bottom: Math.min(bottom, item.clip?.bottom ?? bottom) };
+      }
+      return true;
+    case "image": {
+      if (item.y >= bottom - 0.01) return false;
+      const visible = bottom - item.y;
+      if (visible < item.height - 0.01 && !item.rotation && !item.rotate) {
+        const c = item.crop ?? { l: 0, t: 0, r: 0, b: 0 };
+        const shown = 1 - c.t - c.b;
+        item.crop = { ...c, b: c.b + shown * (1 - visible / item.height) };
+        item.height = visible;
+      }
+      return true;
+    }
+    case "rect":
+      if (item.y >= bottom - 0.01) return false;
+      item.height = Math.min(item.height, bottom - item.y);
+      return true;
+    case "edge":
+      if (Math.min(item.y1, item.y2) > bottom + 0.01) return false;
+      item.y1 = Math.min(item.y1, bottom);
+      item.y2 = Math.min(item.y2, bottom);
+      return true;
+    case "grip":
+      return item.y1 < bottom;
+    default:
+      return item.y < bottom;
+  }
+}
+
 function offsetItem(item: PageItem, dx: number, dy: number): void {
   switch (item.kind) {
     case "text":
       item.x += dx;
       item.baseline += dy;
       item.lineTop += dy;
+      // A clip box moves with its line: a text box's clipped first line, or
+      // an exact row's line in a table laid inside a frame and then placed
+      // on the page.
+      if (item.clip) item.clip = { top: item.clip.top + dy, bottom: item.clip.bottom + dy };
       if (item.glyphTop !== undefined) item.glyphTop += dy;
       if (item.caretClampX !== undefined) item.caretClampX += dx;
       break;

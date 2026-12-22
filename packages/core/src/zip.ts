@@ -1,4 +1,5 @@
 import { unzipSync, strFromU8 } from "fflate";
+import { DEFAULT_XML_LIMITS, countElements, parseXml, rejectXmlDeclarations } from "./xml.js";
 import { unsupportedFileMessage } from "./parse/file-type.js";
 
 /** Fixed mtime for every zip entry we write (2020-01-01T00:00:00Z). Without
@@ -15,31 +16,166 @@ export const DEFAULT_ZIP_LIMITS = {
   maxEntries: 20_000,
 };
 
+/** A part that is XML: inflated whole, decoded and parsed, so parseXml's
+ * DEFAULT_XML_LIMITS.maxLength holds it. */
+export const XML_PART = /\.(xml|rels|vml)$/i;
+
+/**
+ * What one document may hold, so that a document at every limit opens
+ * (DocxDocument.load) and renders (renderDocxToPdf) in a process with a
+ * 1024 MB heap. Each limit is counted from the zip's directory, or from the
+ * XML's bytes before it is parsed, or as the body streams. The largest each
+ * was in the test corpora (the render-eval corpus's 1,826 .docx files, and
+ * the legacy set's 860 .doc and .docx files) is in brackets; the costs are
+ * what probes at each limit measured.
+ */
+export const DOCUMENT_LIMITS = {
+  /** Every XML part but the main document part (styles, numbering,
+   * headers, footers, notes, comments, settings, theme, charts),
+   * together, in bytes [1.0 MB] ... */
+  heldBytes: 8 << 20,
+  /** ... in elements [38,000] ... */
+  heldElements: 150_000,
+  /** ... and in paragraphs and table cells [790]: a header's paragraph
+   * costs about 3 KB in the render. */
+  heldBlocks: 10_000,
+  /** The main document part's elements [558,000]: about 0.5 KB each loaded,
+   * and about 1 KB each rendered when they are text runs ... */
+  documentElements: 1_000_000,
+  /** ... and its paragraphs and table cells [23,000]: 250,000 empty ones
+   * load in 470 MB and render in 465 MB. */
+  documentBlocks: 250_000,
+  /** One block of the body (a paragraph or table) as the streaming render
+   * holds it, in bytes [2.0 MB] ... */
+  blockBytes: 8 << 20,
+  /** ... in bytes of text [255 KB]: a paragraph's text costs the render
+   * about 500 bytes a byte as it is laid out ... */
+  blockText: 1 << 20,
+  /** ... in elements [69,000] ... */
+  blockElements: 250_000,
+  /** ... and in table rows, nested tables' included [407]: the render's
+   * time grows with the square of a table's rows, 20 seconds at the limit. */
+  tableRows: 20_000,
+};
+
+/**
+ * Holds a package's entries to DEFAULT_ZIP_LIMITS, each XML part to
+ * DEFAULT_XML_LIMITS.maxLength, and the XML parts but the main document
+ * part to DOCUMENT_LIMITS.heldBytes, from the sizes the zip's directory
+ * gives, before any entry is inflated. Bytes are compared with the XML
+ * limit, which counts characters: UTF-8 has at least one byte a character,
+ * so this check is the stricter one.
+ */
+export class ZipBudget {
+  private entries = 0;
+  private total = 0;
+  /** Each XML part's size. */
+  private readonly xml = new Map<string, number>();
+
+  add(name: string, size: number): void {
+    if (++this.entries > DEFAULT_ZIP_LIMITS.maxEntries) throw new Error(`zip has too many entries (> ${DEFAULT_ZIP_LIMITS.maxEntries})`);
+    if (XML_PART.test(name) && size > DEFAULT_XML_LIMITS.maxLength) throw new Error(`too large: ${name} is ${size} bytes, over the ${DEFAULT_XML_LIMITS.maxLength} an XML part may be`);
+    if (XML_PART.test(name)) this.xml.set(name, size);
+    this.total += size;
+    if (this.total > DEFAULT_ZIP_LIMITS.maxTotalUncompressed) throw new Error(`too large: the zip's parts come to over ${DEFAULT_ZIP_LIMITS.maxTotalUncompressed} bytes`);
+  }
+
+  /** Hold every XML part but `docPart` to DOCUMENT_LIMITS.heldBytes, together. */
+  holdParts(docPart: string): void {
+    let held = 0;
+    for (const [name, size] of this.xml) if (name !== docPart) held += size;
+    if (held > DOCUMENT_LIMITS.heldBytes) throw new Error(`too large: the XML parts other than ${docPart} come to ${held} bytes, over the ${DOCUMENT_LIMITS.heldBytes} they may be together`);
+  }
+
+  /** An XML part's size, as added. */
+  xmlSize(name: string): number | undefined {
+    return this.xml.get(name);
+  }
+}
+
+/** Hold every entry of the zip `data` to ZipBudget, from its directory: an
+ * unzip whose filter takes no entry inflates nothing. Only _rels/.rels is
+ * inflated, held to DOCUMENT_LIMITS.heldBytes first, to find the main
+ * document part. */
+export function budgetZip(data: Uint8Array): void {
+  const budget = new ZipBudget();
+  unzipSync(data, {
+    filter: (file) => {
+      budget.add(file.name, file.originalSize);
+      return false;
+    },
+  });
+  const relsSize = budget.xmlSize("_rels/.rels") ?? 0;
+  if (relsSize > DOCUMENT_LIMITS.heldBytes) throw new Error(`too large: _rels/.rels is ${relsSize} bytes, over the ${DOCUMENT_LIMITS.heldBytes} the XML parts other than the document may be`);
+  const rels = relsSize > 0 ? unzipSync(data, { filter: (file) => file.name === "_rels/.rels" })["_rels/.rels"] : undefined;
+  budget.holdParts(mainDocumentPart(rels));
+}
+
+/**
+ * The main document part, as the package relationships (`rels`, the bytes
+ * of _rels/.rels) name it; word/document.xml when they name none. Their
+ * elements are held to DOCUMENT_LIMITS.heldElements before they are parsed.
+ */
+export function mainDocumentPart(rels: Uint8Array | undefined): string {
+  if (rels) {
+    const count = countElements(rels).elements;
+    if (count > DOCUMENT_LIMITS.heldElements) throw new Error(`too large: _rels/.rels holds ${count} elements, over the ${DOCUMENT_LIMITS.heldElements} the XML parts other than the document may hold`);
+    for (const rel of parseXml(strFromU8(rels)).children) {
+      const target = rel.attrs.Target;
+      if (rel.attrs.TargetMode !== "External" && target && (rel.attrs.Type ?? "").endsWith("/officeDocument")) return resolvePartPath("", target);
+    }
+  }
+  return "word/document.xml";
+}
+
+/**
+ * Hold a package's XML parts to DOCUMENT_LIMITS, from their bytes, before
+ * any is parsed: the elements, paragraphs and table cells of every part
+ * but `docPart` together, and those of `docPart`.
+ */
+export function holdXmlCounts(files: Record<string, Uint8Array>, docPart: string): void {
+  let elements = 0;
+  let blocks = 0;
+  for (const [name, bytes] of Object.entries(files)) {
+    if (!XML_PART.test(name)) continue;
+    rejectXmlDeclarations(strFromU8(bytes));
+    const count = countElements(bytes);
+    if (name === docPart) {
+      if (count.elements > DOCUMENT_LIMITS.documentElements) throw new Error(`too large: ${name} holds ${count.elements} elements, over the ${DOCUMENT_LIMITS.documentElements} it may hold`);
+      if (count.blocks > DOCUMENT_LIMITS.documentBlocks) throw new Error(`too large: ${name} holds ${count.blocks} paragraphs and table cells, over the ${DOCUMENT_LIMITS.documentBlocks} it may hold`);
+    } else {
+      elements += count.elements;
+      blocks += count.blocks;
+    }
+  }
+  if (elements > DOCUMENT_LIMITS.heldElements) throw new Error(`too large: the XML parts other than ${docPart} hold ${elements} elements, over the ${DOCUMENT_LIMITS.heldElements} they may hold together`);
+  if (blocks > DOCUMENT_LIMITS.heldBlocks) throw new Error(`too large: the XML parts other than ${docPart} hold ${blocks} paragraphs and table cells, over the ${DOCUMENT_LIMITS.heldBlocks} they may hold together`);
+}
+
 /** A read-only view over the OPC (zip) package inside a .docx file. */
 export class Package {
   private files: Record<string, Uint8Array>;
 
+  /** Every entry is held to ZipBudget before any is inflated. fflate
+   * inflates an entry into a buffer of the size the directory gives, so an
+   * entry whose data holds more stops there: memory stays within the
+   * budget, and the entry fails, or comes out cut short (an XML part then
+   * fails to parse). */
   constructor(data: Uint8Array) {
     const unsupported = unsupportedFileMessage(data);
     if (unsupported) throw new Error(unsupported);
-    let total = 0;
-    let entries = 0;
-    this.files = unzipSync(data, {
-      // fflate calls this before it unpacks each entry, so an oversized
-      // package is refused before it takes the memory. A stored entry takes
-      // its compressed size, whatever original size it declares.
-      filter: (entry) => {
-        entries++;
-        total += Math.max(entry.size, entry.originalSize);
-        if (entries > DEFAULT_ZIP_LIMITS.maxEntries) {
-          throw new Error(`zip has too many entries (> ${DEFAULT_ZIP_LIMITS.maxEntries})`);
-        }
-        if (total > DEFAULT_ZIP_LIMITS.maxTotalUncompressed) {
-          throw new Error(`zip uncompressed size exceeds ${DEFAULT_ZIP_LIMITS.maxTotalUncompressed} bytes`);
-        }
-        return true;
-      },
-    });
+    budgetZip(data);
+    let name = "";
+    try {
+      this.files = unzipSync(data, {
+        filter: (file) => {
+          name = file.name;
+          return true;
+        },
+      });
+    } catch (error) {
+      throw name ? new Error(`${name} is corrupt`) : error;
+    }
   }
 
   static from(data: ArrayBuffer | Uint8Array): Package {

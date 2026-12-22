@@ -1,4 +1,4 @@
-import { Border, EmbeddedObjectReference, Model3DReference, Run, RunProps, WebVideoReference } from "../model.js";
+import { Border, EmbeddedObjectReference, Model3DReference, Revision, Run, RunProps, WebVideoReference } from "../model.js";
 import type { ChartData, SmartArtData } from "../model.js";
 import type { XmlElement } from "../xml.js";
 
@@ -24,6 +24,9 @@ export interface FontSpec {
   italic: boolean;
   /** Pair kerning is active because the run met its w:kern size threshold. */
   kerning?: boolean;
+  /** The run's complex-script language (w:lang w:bidi, BCP 47), for the
+   * shaper's language-specific forms; absent when the run names none. */
+  lang?: string;
   /** Optional PAINT-only family tried before `family` in the CSS stack, without
    * affecting metrics or width lookups (keyed by `family`). Used for CJK: the
    * line-pitch profile stays keyed by the macOS substitute face while the real
@@ -102,6 +105,13 @@ export interface TextItem {
    * anything that draws from item geometry — selection, comment highlights —
    * must skip it or it paints a block where there is no text. */
   hidden?: true;
+  /** The box an exact-height table row clips this line to (page px): the
+   * line starts inside the row but crosses its bottom edge, and only the
+   * part inside the box is drawn, as Word draws it. */
+  clip?: { top: number; bottom: number };
+  /** The text is part of a tracked change, or its paragraph's format was
+   * changed: a printed markup page bars the line in the margin. */
+  changed?: true;
   /** Source drawing when this text belongs to an independently editable
    * text-box story. */
   textboxStory?: XmlElement;
@@ -126,6 +136,8 @@ export interface TextItem {
    * confined to its table cell pins the caret at the cell's content edge
    * (Word behavior) while the span keeps its true hanging layout x. */
   caretClampX?: number;
+  /** A trailing space hung past the line's end: it draws no underline or strike. */
+  hanging?: boolean;
 }
 
 export interface RectItem {
@@ -152,6 +164,12 @@ export interface LineEdgeItem {
   x2: number;
   y2: number;
   border: Border;
+  /** PDF paint extensions along the rule; layout keeps the original endpoints. */
+  extendStart?: number;
+  extendEnd?: number;
+  /** The box's shadow strip, and its extension past the bottom-right corner. */
+  shadowSide?: "right" | "bottom";
+  shadowEnd?: number;
   /** Semantic paint provenance used by render-layer comparison. */
   role?: "table-rule";
   /** Rotate about a point (px, relative to this item's top-left). */
@@ -196,6 +214,11 @@ export interface ImageItem {
   model3D?: Model3DReference;
   webVideo?: WebVideoReference;
   embeddedObject?: EmbeddedObjectReference;
+  /** Printed markup: the tracked changes the picture's run is part of, and
+   * the run's revision color, which frames the picture (and strikes a
+   * deleted one). A balloon and a change bar go with them, as for text. */
+  changes?: Revision[];
+  changeColor?: string;
 }
 
 export interface ChartItem {
